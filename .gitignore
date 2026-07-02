@@ -1,0 +1,26 @@
+# Unreal Engine generated
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+
+# Plugin generated
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+
+# IDE / local
+.vs/
+.vscode/
+*.VC.db
+*.VC.opendb
+*.suo
+*.opensdf
+*.sdf
+*.tmp
+
+# Python / scripts
+__pycache__/
+*.pyc
+
+# Local agent/tool state
+.agents/
