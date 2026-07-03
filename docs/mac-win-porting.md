@@ -37,18 +37,18 @@ Do not maintain separate Mac/Win plugin versions.
 
 | Item | Mac | Win | Notes |
 |---|---|---|---|
-| Build Runtime | Pass | Not Tested | |
-| Build Editor | Pass | Not Tested | |
-| Open Project | Pass | Not Tested | Editor opens on macOS with plugin loaded |
+| Build Runtime | Pass | Not Tested | Runtime target still only covered by macOS build validation |
+| Build Editor | Pass | Pass | Editor target compiles on macOS and Windows |
+| Open Project | Pass | Pass | Editor opens with plugin loaded on both platforms |
 | Open Workflow Asset | Not Tested | Not Tested | |
 | Render Still | Pass | Not Tested | Covered by realtime refresh automation using `Render Still` |
 | Render Sequence | Pass | Not Tested | `AIMedia.Editor.Render.SequenceCompletes` passes on macOS |
 | Preview Image | Not Tested | Not Tested | |
-| Preview Sequence | Pass | Not Tested | Covered by render/media automation preview refresh assertions |
-| Preview Video | Pass | Not Tested | Covered by media encode/decode automation preview refresh assertions |
+| Preview Sequence | Pass | Pass | Covered by preview/media automation assertions |
+| Preview Video | Pass | Pass | Covered by media encode/decode automation preview refresh assertions |
 | Compare | Not Tested | Not Tested | |
-| Encode Video | Pass | Not Tested | `AIMedia.Editor.MediaIO.EncodeDecodeCompletes` passes on macOS |
-| Decode Video | Pass | Not Tested | `AIMedia.Editor.MediaIO.EncodeDecodeCompletes` passes on macOS |
+| Encode Video | Pass | Pass | `AIMedia.Editor.MediaIO.EncodeDecodeCompletes` passes on both platforms |
+| Decode Video | Pass | Pass | `AIMedia.Editor.MediaIO.EncodeDecodeCompletes` passes on both platforms |
 | Comfy Submit | Not Tested | Not Tested | |
 | Comfy Fetch | Not Tested | Not Tested | |
 
@@ -91,6 +91,15 @@ Do not maintain separate Mac/Win plugin versions.
 
 - Updated shared plugin conventions in `Plugins/AIMedia/README.md`
 - Confirmed the project continues to follow a single-codebase strategy for Mac and Win
+- Fixed Windows FFmpeg discovery to handle WinGet installs, `where ffmpeg`, and `.bat`/`.cmd` wrappers
+- Removed FFmpeg stdout/stderr pipe capture for media encode/decode/snapshot external processes so Windows no longer stalls after output generation
+- Verified macOS editor rebuild still succeeds after the Windows-specific compatibility fix
+- Verified Windows editor rebuild succeeds on `E:\\UEProject\\AIVideo`
+- Verified Windows project open succeeds via `UnrealEditor-Cmd.exe`
+- Verified Windows automation tests pass:
+  - `AIMedia.Editor.GraphSchema.CommonNodes`
+  - `AIMedia.Editor.PreviewResolver.RealtimeChain`
+  - `AIMedia.Editor.MediaIO.EncodeDecodeCompletes`
 - Current shared behavior rules now include:
   - progress bars only show while nodes are executing
   - preview windows must be reopenable and brought back to front from node double-click
@@ -99,9 +108,6 @@ Do not maintain separate Mac/Win plugin versions.
 
 ## Next steps
 
-1. Pull the same branch on Windows and verify compile plus project open.
-2. Run the same three automation tests on Windows:
-   - `AIMedia.Editor.Render.RefreshesRealtimeNodes`
-   - `AIMedia.Editor.Render.SequenceCompletes`
-   - `AIMedia.Editor.MediaIO.EncodeDecodeCompletes`
-3. Validate `Compare`, workflow asset editing, `Image Generation`, and `Snapshot Frame` in a manual UI pass on both platforms.
+1. On Windows, manually validate editor UI interactions for `Compare`, workflow editing, `Image Generation`, and `Snapshot Frame`.
+2. Re-run the same manual UI checks on macOS to confirm visual behavior parity.
+3. When the next feature starts, continue on the same shared branch model instead of splitting platform versions.
