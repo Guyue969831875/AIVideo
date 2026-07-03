@@ -40,7 +40,7 @@ Do not maintain separate Mac/Win plugin versions.
 | Build Runtime | Pass | Not Tested | Runtime target still only covered by macOS build validation |
 | Build Editor | Pass | Pass | Editor target compiles on macOS and Windows |
 | Open Project | Pass | Pass | Editor opens with plugin loaded on both platforms |
-| Open Workflow Asset | Not Tested | Not Tested | |
+| Open Workflow Asset | Not Tested | Pass | Manual Windows smoke test reported no major issues |
 | Render Still | Pass | Not Tested | Covered by realtime refresh automation using `Render Still` |
 | Render Sequence | Pass | Not Tested | `AIMedia.Editor.Render.SequenceCompletes` passes on macOS |
 | Preview Image | Not Tested | Not Tested | |
@@ -100,6 +100,7 @@ Do not maintain separate Mac/Win plugin versions.
   - `AIMedia.Editor.GraphSchema.CommonNodes`
   - `AIMedia.Editor.PreviewResolver.RealtimeChain`
   - `AIMedia.Editor.MediaIO.EncodeDecodeCompletes`
+- Verified Windows manual smoke test reported no major issues after the automation pass
 - Current shared behavior rules now include:
   - progress bars only show while nodes are executing
   - preview windows must be reopenable and brought back to front from node double-click
@@ -108,6 +109,6 @@ Do not maintain separate Mac/Win plugin versions.
 
 ## Next steps
 
-1. On Windows, manually validate editor UI interactions for `Compare`, workflow editing, `Image Generation`, and `Snapshot Frame`.
-2. Re-run the same manual UI checks on macOS to confirm visual behavior parity.
-3. When the next feature starts, continue on the same shared branch model instead of splitting platform versions.
+1. Continue feature work on macOS on the same shared branch.
+2. After each Mac-side feature change, re-run targeted Mac validation first.
+3. Sync the same branch to Windows only when the next cross-platform feature checkpoint is ready.
