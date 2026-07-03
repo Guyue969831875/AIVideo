@@ -33,6 +33,24 @@ Do not maintain separate Mac/Win plugin versions.
 - After pulling on Win, the same branch should be verified again on Windows before calling the change cross-platform complete
 - When updating docs or behavior rules, update the shared docs first so both platforms follow the same contract
 
+## Windows SSH test environment
+
+- Host IP: `192.168.10.93`
+- SSH user: `guyue\\guyue1314`
+- Project path: `E:\\UEProject\\AIVideo`
+- UE path: `D:\\Program Files\\UE\\UE_5.8`
+- SSH command:
+  - `ssh -l "guyue\\guyue1314" 192.168.10.93`
+- After login, switch project directory:
+  - `cd /d E:\\UEProject\\AIVideo`
+- Windows editor build command:
+  - `"D:\\Program Files\\UE\\UE_5.8\\Engine\\Build\\BatchFiles\\Build.bat" AIVideoEditor Win64 Development -Project="E:/UEProject/AIVideo/AIVideo.uproject" -WaitMutex -NoHotReload`
+- Windows commandlet open / automation command:
+  - `"D:\\Program Files\\UE\\UE_5.8\\Engine\\Binaries\\Win64\\UnrealEditor-Cmd.exe" "E:/UEProject/AIVideo/AIVideo.uproject" -Unattended -NullRHI -NoSound -nop4 -NoAutoSDK -DDC-ForceMemoryCache -TestExit="Automation Test Queue Empty" -ExecCmds="Automation RunTests AIMedia.Editor.GraphSchema.CommonNodes+AIMedia.Editor.PreviewResolver.RealtimeChain+AIMedia.Editor.MediaIO.EncodeDecodeCompletes; Quit"`
+- Credentials:
+  - Store the password outside the repo and reuse it locally when reconnecting.
+  - Because this is a LAN host, confirm the IP again if Windows switches networks or reassigns DHCP.
+
 ## Verification matrix
 
 | Item | Mac | Win | Notes |
