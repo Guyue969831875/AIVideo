@@ -1425,6 +1425,15 @@ namespace
 #endif
     }
 
+    FString GetFFmpegLookupToken()
+    {
+#if PLATFORM_WINDOWS
+        return TEXT("ffmpeg");
+#else
+        return GetFFmpegExecutableName();
+#endif
+    }
+
     TArray<FString> GetFFmpegCandidatePaths()
     {
         TArray<FString> CandidatePaths;
@@ -1437,7 +1446,7 @@ namespace
             TEXT("C:/Program Files (x86)/ffmpeg/bin/ffmpeg.exe"),
             TEXT("D:/ffmpeg/bin/ffmpeg.exe"),
             TEXT("E:/ffmpeg/bin/ffmpeg.exe"),
-            FPaths::Combine(FPlatformProcess::UserSettingsDir(), TEXT("../Local/Microsoft/WinGet/Links/ffmpeg.exe")),
+            FPaths::Combine(FPlatformProcess::UserSettingsDir(), TEXT("Microsoft/WinGet/Links/ffmpeg.exe")),
             FPaths::Combine(FPlatformProcess::UserDir(), TEXT("AppData/Local/Microsoft/WinGet/Links/ffmpeg.exe"))
         };
 #elif PLATFORM_MAC
@@ -1499,6 +1508,98 @@ namespace
             return FString();
         }
 
+#if PLATFORM_WINDOWS
+        const FString ExecutableDirectory = FPaths::GetPath(ExecutablePath);
+        const FString ExecutableExtension = FPaths::GetExtension(ExecutablePath, false).ToLower();
+        if (ExecutableExtension == TEXT("bat") || ExecutableExtension == TEXT("cmd"))
+        {
+            FString ScriptText;
+            if (!FFileHelper::LoadFileToString(ScriptText, *ExecutablePath))
+            {
+                return ExecutablePath;
+            }
+
+            auto TryResolveBatchPath = [&ExecutableDirectory](FString CandidatePath) -> FString
+            {
+                CandidatePath.TrimStartAndEndInline();
+                CandidatePath.RemoveFromStart(TEXT("\""));
+                CandidatePath.RemoveFromEnd(TEXT("\""));
+                CandidatePath.ReplaceInline(TEXT("%~dp0"), *(ExecutableDirectory / TEXT("")));
+
+                if (CandidatePath.IsEmpty())
+                {
+                    return FString();
+                }
+
+                if (FPaths::IsRelative(CandidatePath))
+                {
+                    CandidatePath = FPaths::Combine(ExecutableDirectory, CandidatePath);
+                }
+
+                FPaths::NormalizeFilename(CandidatePath);
+                FPaths::CollapseRelativeDirectories(CandidatePath);
+                return FPaths::FileExists(CandidatePath) ? CandidatePath : FString();
+            };
+
+            TArray<FString> Lines;
+            ScriptText.ParseIntoArrayLines(Lines, true);
+            for (const FString& RawLine : Lines)
+            {
+                const FString TrimmedLine = RawLine.TrimStartAndEnd();
+                if (!TrimmedLine.Contains(TEXT(".exe"), ESearchCase::IgnoreCase))
+                {
+                    continue;
+                }
+
+                int32 SearchStart = 0;
+                while (SearchStart < TrimmedLine.Len())
+                {
+                    int32 OpenQuoteIndex = INDEX_NONE;
+                    int32 CloseQuoteIndex = INDEX_NONE;
+                    if (!TrimmedLine.FindChar(TEXT('"'), OpenQuoteIndex) || OpenQuoteIndex < SearchStart)
+                    {
+                        break;
+                    }
+
+                    CloseQuoteIndex = TrimmedLine.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, OpenQuoteIndex + 1);
+                    if (CloseQuoteIndex == INDEX_NONE)
+                    {
+                        break;
+                    }
+
+                    SearchStart = CloseQuoteIndex + 1;
+                    const FString QuotedCandidate = TrimmedLine.Mid(OpenQuoteIndex + 1, CloseQuoteIndex - OpenQuoteIndex - 1);
+                    if (!QuotedCandidate.Contains(TEXT(".exe"), ESearchCase::IgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (const FString ResolvedPath = TryResolveBatchPath(QuotedCandidate); !ResolvedPath.IsEmpty())
+                    {
+                        return ResolvedPath;
+                    }
+                }
+
+                TArray<FString> Tokens;
+                TrimmedLine.ParseIntoArrayWS(Tokens, nullptr, true);
+                for (const FString& Token : Tokens)
+                {
+                    if (!Token.Contains(TEXT(".exe"), ESearchCase::IgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (const FString ResolvedPath = TryResolveBatchPath(Token); !ResolvedPath.IsEmpty())
+                    {
+                        return ResolvedPath;
+                    }
+                }
+            }
+
+            return ExecutablePath;
+        }
+#endif
+
         FString ScriptText;
         if (!FFileHelper::LoadFileToString(ScriptText, *ExecutablePath))
         {
@@ -1548,7 +1649,9 @@ namespace
     {
         for (const FString& Candidate : GetFFmpegCandidatePaths())
         {
-            const FString Normalized = FPaths::ConvertRelativePathToFull(Candidate);
+            FString Normalized = FPaths::ConvertRelativePathToFull(Candidate);
+            FPaths::NormalizeFilename(Normalized);
+            FPaths::CollapseRelativeDirectories(Normalized);
             if (FPaths::FileExists(Normalized))
             {
                 return Normalized;
@@ -1558,7 +1661,7 @@ namespace
         FString StdOut;
         FString StdErr;
         int32 ReturnCode = INDEX_NONE;
-        FPlatformProcess::ExecProcess(*GetExecutableLookupCommand(), *GetFFmpegExecutableName(), &ReturnCode, &StdOut, &StdErr);
+        FPlatformProcess::ExecProcess(*GetExecutableLookupCommand(), *GetFFmpegLookupToken(), &ReturnCode, &StdOut, &StdErr);
         if (ReturnCode == 0)
         {
             TArray<FString> Lines;
@@ -4928,15 +5031,6 @@ void UAIMediaEditorSubsystem::BeginExternalMediaProcess(const FGuid& RunId, cons
         Execution.WorkingDirectory = BaseOutputDirectory;
         void* PipeStdOut = nullptr;
         void* PipeStdErr = nullptr;
-#if !PLATFORM_MAC
-        if (!FPlatformProcess::CreatePipe(Execution.ReadPipe, Execution.WritePipe))
-        {
-            FailNodeExecution(JobId, TEXT("Failed to create pipes for FFmpeg encode process."));
-            return;
-        }
-        PipeStdOut = Execution.WritePipe;
-        PipeStdErr = Execution.WritePipe;
-#endif
 
         const bool bLaunchDetached =
 #if PLATFORM_MAC
@@ -4999,15 +5093,6 @@ void UAIMediaEditorSubsystem::BeginExternalMediaProcess(const FGuid& RunId, cons
         Execution.WorkingDirectory = OutputFolder;
         void* PipeStdOut = nullptr;
         void* PipeStdErr = nullptr;
-#if !PLATFORM_MAC
-        if (!FPlatformProcess::CreatePipe(Execution.ReadPipe, Execution.WritePipe))
-        {
-            FailNodeExecution(JobId, TEXT("Failed to create pipes for FFmpeg decode process."));
-            return;
-        }
-        PipeStdOut = Execution.WritePipe;
-        PipeStdErr = Execution.WritePipe;
-#endif
 
         const bool bLaunchDetached =
 #if PLATFORM_MAC
@@ -5065,15 +5150,6 @@ void UAIMediaEditorSubsystem::BeginExternalMediaProcess(const FGuid& RunId, cons
         Execution.WorkingDirectory = BaseOutputDirectory;
         void* PipeStdOut = nullptr;
         void* PipeStdErr = nullptr;
-#if !PLATFORM_MAC
-        if (!FPlatformProcess::CreatePipe(Execution.ReadPipe, Execution.WritePipe))
-        {
-            FailNodeExecution(JobId, TEXT("Failed to create pipes for FFmpeg snapshot process."));
-            return;
-        }
-        PipeStdOut = Execution.WritePipe;
-        PipeStdErr = Execution.WritePipe;
-#endif
 
         const bool bLaunchDetached =
 #if PLATFORM_MAC

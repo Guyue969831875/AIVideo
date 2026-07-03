@@ -8,9 +8,11 @@ Do not split the plugin into separate Mac and Win versions.
 
 ## Branch workflow
 
-Use a single feature branch for the porting work:
+Use a single feature branch for the porting work.
 
-- `feature/mac-port`
+Recommended branch naming:
+
+- `codex/<feature-name>`
 
 Recommended loop for every change:
 
