@@ -50,6 +50,18 @@ bool UAIMediaMediaIONode::IsRealtimeNode() const
     return Operation == EAIMediaMediaIOOperation::PreviewMedia;
 }
 
+bool UAIMediaMediaIONode::IsSourceNode() const
+{
+    return IsImportOperation();
+}
+
+bool UAIMediaMediaIONode::IsImportOperation() const
+{
+    return Operation == EAIMediaMediaIOOperation::ImportImage
+        || Operation == EAIMediaMediaIOOperation::ImportSequence
+        || Operation == EAIMediaMediaIOOperation::ImportVideo;
+}
+
 void UAIMediaMediaIONode::BuildPins()
 {
     switch (Operation)

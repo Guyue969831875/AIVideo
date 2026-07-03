@@ -394,6 +394,13 @@ void SAIMediaGraphNode::Construct(const FArguments& InArgs, UAIMediaGraphNode* I
         MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Ultrawide21x9),
         MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Custom)
     };
+    ImageGenerationImageCountOptions =
+    {
+        MakeShared<int32>(1),
+        MakeShared<int32>(2),
+        MakeShared<int32>(3),
+        MakeShared<int32>(4)
+    };
     SetCursor(EMouseCursor::CardinalCross);
     UpdateGraphNode();
 }
@@ -778,6 +785,36 @@ void SAIMediaGraphNode::UpdateGraphNode()
                                         ]
                                 ]
                             ]
+                            + SVerticalBox::Slot()
+                            .AutoHeight()
+                            .Padding(0.f, 8.f, 0.f, 0.f)
+                            [
+                                SNew(SHorizontalBox)
+                                + SHorizontalBox::Slot()
+                                .AutoWidth()
+                                .VAlign(VAlign_Center)
+                                [
+                                    SNew(STextBlock)
+                                    .Text(FText::FromString(TEXT("Count")))
+                                ]
+                                + SHorizontalBox::Slot()
+                                .FillWidth(1.f)
+                                .Padding(8.f, 0.f, 0.f, 0.f)
+                                [
+                                    SNew(SComboBox<TSharedPtr<int32>>)
+                                    .OptionsSource(&ImageGenerationImageCountOptions)
+                                    .OnSelectionChanged(this, &SAIMediaGraphNode::HandleImageGenerationImageCountSelectionChanged)
+                                    .OnGenerateWidget_Lambda([](TSharedPtr<int32> Item)
+                                    {
+                                        const int32 Count = Item.IsValid() ? *Item : 1;
+                                        return SNew(STextBlock).Text(FText::AsNumber(Count));
+                                    })
+                                    [
+                                        SNew(STextBlock)
+                                        .Text(this, &SAIMediaGraphNode::GetImageGenerationImageCountLabel)
+                                    ]
+                                ]
+                            ]
                         ]
                     ]
                 ]
@@ -996,6 +1033,7 @@ void SAIMediaGraphNode::UpdateGraphNode()
                         .ShowCaption(true)
                         .ShowExpandButton(false)
                         .ShowPlaybackControls(true)
+                        .FrameSelectionOnly(true)
                         .PreviewKind(TAttribute<EAIMediaPreviewMediaKind>::CreateLambda([this]()
                         {
                             if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
@@ -1468,7 +1506,7 @@ EVisibility SAIMediaGraphNode::GetRunButtonVisibility() const
 {
     if (const UAIMediaGraphNode* Node = GetAIMediaNode())
     {
-        return Node->IsRealtimeNode() ? EVisibility::Collapsed : EVisibility::Visible;
+        return (Node->IsRealtimeNode() || Node->IsSourceNode()) ? EVisibility::Collapsed : EVisibility::Visible;
     }
     return EVisibility::Collapsed;
 }
@@ -1696,6 +1734,55 @@ void SAIMediaGraphNode::HandleImageGenerationAspectRatioChanged(EAIMediaImageGen
         ImageGenerationNode->OutputResolution = UAIMediaImageGenerationNode::GetDefaultResolutionForAspectRatio(NewAspectRatio);
     }
 
+    MarkNodeConfigurationDirty(ImageGenerationNode);
+    NotifyNodeConfigurationChanged(ImageGenerationNode);
+}
+
+TOptional<int32> SAIMediaGraphNode::GetImageGenerationImageCount() const
+{
+    if (const UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode())
+    {
+        return FMath::Clamp(ImageGenerationNode->ImageCount, 1, 4);
+    }
+
+    return TOptional<int32>();
+}
+
+FText SAIMediaGraphNode::GetImageGenerationImageCountLabel() const
+{
+    return FText::AsNumber(GetImageGenerationImageCount().Get(1));
+}
+
+void SAIMediaGraphNode::HandleImageGenerationImageCountSelectionChanged(TSharedPtr<int32> NewSelection, ESelectInfo::Type)
+{
+    if (NewSelection.IsValid())
+    {
+        HandleImageGenerationImageCountChanged(*NewSelection);
+    }
+}
+
+void SAIMediaGraphNode::HandleImageGenerationImageCountChanged(int32 NewCount)
+{
+    UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode();
+    if (!ImageGenerationNode)
+    {
+        return;
+    }
+
+    const int32 ClampedCount = FMath::Clamp(NewCount, 1, 4);
+    if (ImageGenerationNode->ImageCount == ClampedCount)
+    {
+        return;
+    }
+
+    ImageGenerationNode->Modify();
+    if (UAIMediaWorkflowAsset* WorkflowAsset = ImageGenerationNode->GetTypedOuter<UAIMediaWorkflowAsset>())
+    {
+        WorkflowAsset->Modify();
+    }
+
+    ImageGenerationNode->ImageCount = ClampedCount;
+    ImageGenerationNode->RebuildPinsPreservingLinks();
     MarkNodeConfigurationDirty(ImageGenerationNode);
     NotifyNodeConfigurationChanged(ImageGenerationNode);
 }

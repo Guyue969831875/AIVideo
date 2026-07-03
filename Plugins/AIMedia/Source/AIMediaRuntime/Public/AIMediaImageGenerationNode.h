@@ -25,6 +25,9 @@ public:
     UPROPERTY(EditAnywhere, Category = "Image Generation", meta = (ClampMin = "64", UIMin = "64"))
     FIntPoint OutputResolution = FIntPoint(1024, 1024);
 
+    UPROPERTY(EditAnywhere, Category = "Image Generation", meta = (ClampMin = "1", ClampMax = "4", UIMin = "1", UIMax = "4"))
+    int32 ImageCount = 1;
+
     UPROPERTY(EditAnywhere, Category = "Image Generation")
     FDirectoryPath TargetDirectory;
 
@@ -35,6 +38,7 @@ public:
     virtual FLinearColor GetDisplayColor() const override;
     virtual void BuildPins() override;
     virtual void ConfigureFromTemplate(const FName& TemplateName) override;
+    void RebuildPinsPreservingLinks();
 
     static FIntPoint GetDefaultResolutionForAspectRatio(EAIMediaImageGenerationAspectRatio InAspectRatio);
 };

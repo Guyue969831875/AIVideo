@@ -37,6 +37,8 @@ public:
     virtual FText GetDisplayTitle() const override;
     virtual FLinearColor GetDisplayColor() const override;
     virtual bool IsRealtimeNode() const override;
+    virtual bool IsSourceNode() const override;
+    bool IsImportOperation() const;
     virtual void BuildPins() override;
     virtual void ConfigureFromTemplate(const FName& TemplateName) override;
 };

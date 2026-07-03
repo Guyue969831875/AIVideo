@@ -56,6 +56,10 @@ private:
     FVector2D GetImageGenerationAspectRatioPreviewSize(EAIMediaImageGenerationAspectRatio AspectRatio) const;
     void HandleImageGenerationAspectRatioSelectionChanged(TSharedPtr<EAIMediaImageGenerationAspectRatio> NewSelection, ESelectInfo::Type SelectInfo);
     void HandleImageGenerationAspectRatioChanged(EAIMediaImageGenerationAspectRatio NewAspectRatio);
+    TOptional<int32> GetImageGenerationImageCount() const;
+    FText GetImageGenerationImageCountLabel() const;
+    void HandleImageGenerationImageCountSelectionChanged(TSharedPtr<int32> NewSelection, ESelectInfo::Type SelectInfo);
+    void HandleImageGenerationImageCountChanged(int32 NewCount);
     TOptional<int32> GetImageGenerationWidth() const;
     TOptional<int32> GetImageGenerationHeight() const;
     void HandleImageGenerationWidthChanged(int32 NewValue);
@@ -72,4 +76,5 @@ private:
 
     TArray<TSharedPtr<EAIMediaImageGenerationModel>> ImageGenerationModelOptions;
     TArray<TSharedPtr<EAIMediaImageGenerationAspectRatio>> ImageGenerationAspectRatioOptions;
+    TArray<TSharedPtr<int32>> ImageGenerationImageCountOptions;
 };

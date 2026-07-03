@@ -3,6 +3,7 @@
 #include "AIMediaEditorSubsystem.h"
 #include "AIMediaGraph.h"
 #include "AIMediaGraphNode.h"
+#include "AIMediaMediaIONode.h"
 #include "AIMediaPreviewResolver.h"
 #include "AIMediaWorkflowAsset.h"
 #include "AIMediaImageGenerationNode.h"
@@ -95,6 +96,24 @@ namespace
         return false;
     }
 
+    static bool HasSelectableImageGallery(const EAIMediaPreviewMediaKind PreviewKind, const TArray<FString>& SequenceFiles)
+    {
+        return PreviewKind == EAIMediaPreviewMediaKind::Image && SequenceFiles.Num() > 1;
+    }
+
+    static void NormalizeImageGenerationPreviewProgress(const UAIMediaGraphNode* Node, FAIMediaNodeProgressInfo& InOutProgress)
+    {
+        if (!Cast<UAIMediaImageGenerationNode>(Node) || InOutProgress.PreviewSequenceFiles.Num() <= 1)
+        {
+            return;
+        }
+
+        InOutProgress.PreviewKind = EAIMediaPreviewMediaKind::Image;
+        const int32 ClampedIndex = FMath::Clamp(InOutProgress.PreviewFrameIndex, 0, InOutProgress.PreviewSequenceFiles.Num() - 1);
+        InOutProgress.PreviewFrameIndex = ClampedIndex;
+        InOutProgress.PreviewFilePath = InOutProgress.PreviewSequenceFiles[ClampedIndex];
+    }
+
     static void ApplySnapshotToProgress(
         const FAIMediaNodeOutputSnapshot& Snapshot,
         const FAIMediaNodeViewState* ViewState,
@@ -117,7 +136,8 @@ namespace
         OutProgress.PreviewSequenceFiles = Snapshot.ResolvedFiles;
 
         const int32 SelectedFrameIndex = ViewState ? FMath::Max(0, ViewState->SelectedFrameIndex) : 0;
-        if (Snapshot.PreviewKind == EAIMediaPreviewMediaKind::FrameSequence && !Snapshot.ResolvedFiles.IsEmpty())
+        if ((Snapshot.PreviewKind == EAIMediaPreviewMediaKind::FrameSequence || HasSelectableImageGallery(Snapshot.PreviewKind, Snapshot.ResolvedFiles))
+            && !Snapshot.ResolvedFiles.IsEmpty())
         {
             const int32 ClampedIndex = FMath::Clamp(SelectedFrameIndex, 0, Snapshot.ResolvedFiles.Num() - 1);
             OutProgress.PreviewFrameIndex = ClampedIndex;
@@ -145,7 +165,8 @@ namespace
             return !FilePath.IsEmpty() && IFileManager::Get().FileExists(*FilePath);
         };
 
-        if (Job.PreviewKind == EAIMediaPreviewMediaKind::FrameSequence)
+        if (Job.PreviewKind == EAIMediaPreviewMediaKind::FrameSequence
+            || HasSelectableImageGallery(Job.PreviewKind, Job.PreviewSequenceFiles))
         {
             for (const FString& FilePath : Job.PreviewSequenceFiles)
             {
@@ -233,7 +254,8 @@ namespace
 
         WorkflowAsset->SetNodeOutputSnapshot(Job.NodeId, Snapshot);
 
-        if (Snapshot.PreviewKind == EAIMediaPreviewMediaKind::FrameSequence && !Snapshot.ResolvedFiles.IsEmpty())
+        if ((Snapshot.PreviewKind == EAIMediaPreviewMediaKind::FrameSequence || HasSelectableImageGallery(Snapshot.PreviewKind, Snapshot.ResolvedFiles))
+            && !Snapshot.ResolvedFiles.IsEmpty())
         {
             const FAIMediaNodeViewState* ExistingViewState = WorkflowAsset->FindNodeViewState(Job.NodeId);
             if (!ExistingViewState || ExistingViewState->UpdatedAt <= Job.UpdatedAt)
@@ -281,7 +303,10 @@ namespace
         OutProgress.SecondaryPreviewFrameIndex = Job.SecondaryPreviewFrameIndex;
         OutProgress.PreviewPosterFilePath = Job.PreviewPosterFilePath;
 
-        if (ViewState && OutProgress.PreviewKind == EAIMediaPreviewMediaKind::FrameSequence && !OutProgress.PreviewSequenceFiles.IsEmpty())
+        if (ViewState
+            && (OutProgress.PreviewKind == EAIMediaPreviewMediaKind::FrameSequence
+                || HasSelectableImageGallery(OutProgress.PreviewKind, OutProgress.PreviewSequenceFiles))
+            && !OutProgress.PreviewSequenceFiles.IsEmpty())
         {
             const int32 ClampedIndex = FMath::Clamp(ViewState->SelectedFrameIndex, 0, OutProgress.PreviewSequenceFiles.Num() - 1);
             OutProgress.PreviewFrameIndex = ClampedIndex;
@@ -385,6 +410,7 @@ namespace
 
         FAIMediaNodeProgressInfo ProgressInfo;
         ApplySnapshotToProgress(*State.Snapshot, State.ViewState, ProgressInfo);
+        NormalizeImageGenerationPreviewProgress(Node, ProgressInfo);
         if (ProgressInfo.Status == EAIMediaNodeExecutionStatus::Idle)
         {
             return false;
@@ -405,6 +431,7 @@ namespace
         if (State.bHasStaleInFlightJob)
         {
             ApplyStaleInFlightJobToProgress(*State.Job, ProgressInfo);
+            NormalizeImageGenerationPreviewProgress(Node, ProgressInfo);
             Node->ApplyProgress(ProgressInfo);
             return true;
         }
@@ -420,6 +447,8 @@ namespace
 
             ApplyLegacyJobPreviewToProgress(*State.Job, State.ViewState, ProgressInfo);
         }
+
+        NormalizeImageGenerationPreviewProgress(Node, ProgressInfo);
 
         Node->ApplyProgress(ProgressInfo);
         return true;
@@ -451,6 +480,7 @@ void FAIMediaWorkflowEditorToolkit::InitEditor(const EToolkitMode::Type Mode, co
     FDetailsViewArgs DetailsArgs;
     DetailsArgs.bHideSelectionTip = true;
     DetailsView = PropertyEditorModule.CreateDetailView(DetailsArgs);
+    DetailsView->OnFinishedChangingProperties().AddSP(this, &FAIMediaWorkflowEditorToolkit::HandleDetailsFinishedChangingProperties);
     DetailsView->SetObject(WorkflowAsset);
 
     FGraphAppearanceInfo AppearanceInfo;
@@ -924,6 +954,43 @@ void FAIMediaWorkflowEditorToolkit::HandleSelectionChanged(const TSet<UObject*>&
     }
 
     DetailsView->SetObjects(SelectedObjects);
+}
+
+void FAIMediaWorkflowEditorToolkit::HandleDetailsFinishedChangingProperties(const FPropertyChangedEvent& PropertyChangedEvent)
+{
+    const FProperty* ChangedProperty = PropertyChangedEvent.Property;
+    if (!ChangedProperty || !GEditor)
+    {
+        return;
+    }
+
+    const FName ChangedPropertyName = ChangedProperty->GetFName();
+    const bool bImportSourceChanged =
+        ChangedPropertyName == GET_MEMBER_NAME_CHECKED(UAIMediaMediaIONode, SourceFile) ||
+        ChangedPropertyName == GET_MEMBER_NAME_CHECKED(UAIMediaMediaIONode, SourceDirectory) ||
+        ChangedPropertyName == GET_MEMBER_NAME_CHECKED(UAIMediaMediaIONode, SequenceWildcard);
+
+    if (!bImportSourceChanged)
+    {
+        return;
+    }
+
+    if (PropertyChangedEvent.GetNumObjectsBeingEdited() != 1)
+    {
+        return;
+    }
+
+    const UObject* EditedObject = PropertyChangedEvent.GetObjectBeingEdited(0);
+    UAIMediaMediaIONode* MediaNode = Cast<UAIMediaMediaIONode>(const_cast<UObject*>(EditedObject));
+    if (!MediaNode || !MediaNode->IsImportOperation())
+    {
+        return;
+    }
+
+    if (UAIMediaEditorSubsystem* Subsystem = GEditor->GetEditorSubsystem<UAIMediaEditorSubsystem>())
+    {
+        Subsystem->ExecuteNodeOnly(WorkflowAsset, MediaNode);
+    }
 }
 
 void FAIMediaWorkflowEditorToolkit::HandleGraphEditorFocused(const TSharedRef<SGraphEditor>& InFocusedGraphEditor)

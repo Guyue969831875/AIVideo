@@ -33,6 +33,7 @@ public:
     virtual FLinearColor GetDisplayColor() const { return FLinearColor(0.12f, 0.12f, 0.12f); }
     virtual bool IsLongRunningNode() const { return true; }
     virtual bool IsRealtimeNode() const { return false; }
+    virtual bool IsSourceNode() const { return false; }
     virtual void ConfigureFromTemplate(const FName& TemplateName) {}
 
     virtual void BuildPins();

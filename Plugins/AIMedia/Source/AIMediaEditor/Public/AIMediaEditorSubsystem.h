@@ -199,6 +199,7 @@ private:
     void RequestPreviewFileRelease(const FString& FilePath);
     void RequestPreviewFileResume(const FString& FilePath);
     void BroadcastNodeRefreshRequested(const FAIMediaNodeRefreshNotification& Notification);
+    void PublishPartialNodeOutput(const FGuid& JobId, const FAIMediaExecutionValue& OutputValue, const FString& OutputPath, float Progress, const FString& StatusText);
     bool ResolveNodeOutputValue(const UAIMediaWorkflowAsset* WorkflowAsset, const UAIMediaGraphNode* Node, const FName& OutputPinName, FAIMediaExecutionValue& OutValue, struct FAIMediaNodeProgressInfo& OutPreviewInfo, TSet<FGuid>& VisitedNodeIds) const;
     bool ResolveInputPinValue(const UAIMediaWorkflowAsset* WorkflowAsset, const UEdGraphPin* InputPin, FAIMediaExecutionValue& OutValue, struct FAIMediaNodeProgressInfo& OutPreviewInfo, TSet<FGuid>& VisitedNodeIds) const;
     void PersistOfflineOutputSnapshot(UAIMediaWorkflowAsset* WorkflowAsset, UAIMediaGraphNode* Node, const FAIMediaExecutionValue& OutputValue, const FString& OutputPath, const FAIMediaJob& Job);

@@ -8,6 +8,7 @@
 class IDetailsView;
 class SGraphEditor;
 class UAIMediaWorkflowAsset;
+struct FPropertyChangedEvent;
 struct FAIMediaNodeRefreshNotification;
 
 class FAIMediaWorkflowEditorToolkit final : public FAssetEditorToolkit, public FTickableEditorObject
@@ -53,6 +54,7 @@ private:
     void ExtendToolbar();
     void HandleExecuteWorkflow();
     void HandleSelectionChanged(const TSet<UObject*>& NewSelection);
+    void HandleDetailsFinishedChangingProperties(const FPropertyChangedEvent& PropertyChangedEvent);
     void HandleGraphEditorFocused(const TSharedRef<class SGraphEditor>& InFocusedGraphEditor);
     void HandleGraphNodeSingleClicked(UObject* ClickedObject);
     void RefreshJobs();

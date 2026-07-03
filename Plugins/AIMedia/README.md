@@ -1,6 +1,6 @@
 # AI Media Workflow 插件规划与当前实现
 
-最后更新：2026-07-03
+最后更新：2026-07-04
 
 ## 目标
 
@@ -332,8 +332,11 @@ Compare 放大预览窗口。
 ### 5）快照节点规范
 
 - `Snapshot Frame` 节点允许输入视频或序列帧
-- 节点内提供可拖动的帧进度选择能力
+- 节点内只提供可拖动的帧进度选择能力，不提供播放行为
+- 节点小预览、双击放大预览都必须共享同一个当前选中帧
 - 拖动时应实时预览对应帧
+- 视频输入时，状态文本应显示基于 `frame_rate * duration_seconds` 推导出的 `Frame X / Total`
+- 序列帧输入时，状态文本同样显示 `Frame X / Total`
 - 输出固定为单张图片
 
 ### 6）节点复制规范
@@ -711,6 +714,11 @@ FrameSequence 的 hover 播放只是临时播放体验：
   - 鼠标进入时可临时播放
   - 鼠标移开后恢复到当前选中的那一帧
   - 当前帧不应因为 hover 播放结束而被清空
+- `Snapshot Frame` 节点的源预览属于例外：
+  - 不响应 hover 播放
+  - 不响应单击播放 / 暂停
+  - 只允许通过进度条拖动选帧
+  - 放大预览也保持同样规则
 - 预览体系按“普通预览 / Compare 预览”拆分：
   - `SAIMediaPreviewViewport`：单媒体预览
   - `SAIMediaCompareThumbnail`：节点内 Compare 缩略图
@@ -1009,7 +1017,7 @@ FrameSequence 的 hover 播放只是临时播放体验：
 
 ## 当前限制
 
-- 平台仅支持 Windows Editor
+- 当前以 `UE 5.8` 的 `macOS Editor + Windows Editor` 共用同一套插件代码为准
 - ComfyUI 首版仅支持本机直连
 - Comfy 输入映射当前为“单字段注入”的第一版
 - 序列帧直接喂给 Comfy 的完整批处理流程尚未完成

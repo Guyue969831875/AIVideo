@@ -106,6 +106,96 @@ namespace
         return Value.Left(MaxLen) + TEXT("...(truncated)");
     }
 
+    bool IsImageGalleryValue(const FAIMediaExecutionValue& Value)
+    {
+        return Value.DataType == EAIMediaDataType::Image && Value.FilePaths.Num() > 1;
+    }
+
+    int32 GetRequestedImageGenerationOutputIndex(const UAIMediaImageGenerationNode* Node, const FName& OutputPinName)
+    {
+        if (!Node)
+        {
+            return INDEX_NONE;
+        }
+
+        const int32 OutputCount = FMath::Clamp(Node->ImageCount, 1, 4);
+        if (OutputCount <= 1)
+        {
+            return OutputPinName == TEXT("Image") || OutputPinName == TEXT("Image 1") ? 0 : INDEX_NONE;
+        }
+
+        const FString OutputPinString = OutputPinName.ToString();
+        if (!OutputPinString.StartsWith(TEXT("Image ")))
+        {
+            return INDEX_NONE;
+        }
+
+        int32 ParsedOneBasedIndex = 0;
+        if (!LexTryParseString(ParsedOneBasedIndex, *OutputPinString.RightChop(6)))
+        {
+            return INDEX_NONE;
+        }
+
+        const int32 RequestedIndex = ParsedOneBasedIndex - 1;
+        return RequestedIndex >= 0 && RequestedIndex < OutputCount ? RequestedIndex : INDEX_NONE;
+    }
+
+    void ApplyImageGenerationOutputSelection(
+        const UAIMediaImageGenerationNode* Node,
+        const FName& OutputPinName,
+        FAIMediaExecutionValue& InOutValue,
+        FAIMediaNodeProgressInfo* InOutPreviewInfo)
+    {
+        const int32 RequestedImageIndex = GetRequestedImageGenerationOutputIndex(Node, OutputPinName);
+        if (RequestedImageIndex == INDEX_NONE || !InOutValue.FilePaths.IsValidIndex(RequestedImageIndex))
+        {
+            return;
+        }
+
+        const FString SelectedImagePath = InOutValue.FilePaths[RequestedImageIndex];
+        InOutValue.DataType = EAIMediaDataType::Image;
+        InOutValue.FilePaths = { SelectedImagePath };
+        InOutValue.Metadata.FindOrAdd(TEXT("image_index")) = LexToString(RequestedImageIndex);
+
+        if (!InOutPreviewInfo)
+        {
+            return;
+        }
+
+        InOutPreviewInfo->PreviewKind = EAIMediaPreviewMediaKind::Image;
+        InOutPreviewInfo->PreviewSequenceFiles = InOutValue.FilePaths;
+        InOutPreviewInfo->PreviewFrameIndex = 0;
+        InOutPreviewInfo->PreviewFilePath = SelectedImagePath;
+        InOutPreviewInfo->OutputPath = SelectedImagePath;
+    }
+
+    void NormalizeImageGenerationGalleryOutput(
+        const UAIMediaGraphNode* Node,
+        FAIMediaExecutionValue& InOutValue,
+        FAIMediaNodeProgressInfo* InOutPreviewInfo)
+    {
+        if (!Cast<UAIMediaImageGenerationNode>(Node) || InOutValue.FilePaths.Num() <= 1)
+        {
+            return;
+        }
+
+        InOutValue.DataType = EAIMediaDataType::Image;
+        if (!InOutPreviewInfo)
+        {
+            return;
+        }
+
+        InOutPreviewInfo->PreviewKind = EAIMediaPreviewMediaKind::Image;
+        if (InOutPreviewInfo->PreviewSequenceFiles.IsEmpty())
+        {
+            InOutPreviewInfo->PreviewSequenceFiles = InOutValue.FilePaths;
+        }
+        if (InOutPreviewInfo->PreviewFilePath.IsEmpty() && InOutPreviewInfo->PreviewSequenceFiles.IsValidIndex(0))
+        {
+            InOutPreviewInfo->PreviewFilePath = InOutPreviewInfo->PreviewSequenceFiles[0];
+        }
+    }
+
     FString GetNormalizedComfyBaseUrl(const UAIMediaEditorSettings* Settings)
     {
         FString BaseUrl = Settings ? Settings->ComfyUIBaseUrl : FString();
@@ -774,7 +864,20 @@ namespace
             Descriptor.PreviewPosterFilePath = OutputValue.Metadata.FindRef(TEXT("poster_frame_path"));
             break;
         case EAIMediaDataType::Image:
-            Descriptor.Kind = EAIMediaPreviewMediaKind::Image;
+            if (OutputValue.FilePaths.Num() > 1)
+            {
+                Descriptor.Kind = EAIMediaPreviewMediaKind::Image;
+                Descriptor.SequenceFiles = OutputValue.FilePaths;
+                const int32 InitialImageIndex = FMath::Clamp(
+                    FCString::Atoi(*OutputValue.Metadata.FindRef(TEXT("image_index"))),
+                    0,
+                    OutputValue.FilePaths.Num() - 1);
+                Descriptor.PreviewFilePath = OutputValue.FilePaths[InitialImageIndex];
+            }
+            else
+            {
+                Descriptor.Kind = EAIMediaPreviewMediaKind::Image;
+            }
             break;
         default:
             if (!Descriptor.PreviewFilePath.IsEmpty())
@@ -794,9 +897,19 @@ namespace
             break;
         }
 
-        if (Descriptor.Kind == EAIMediaPreviewMediaKind::FrameSequence && Descriptor.SequenceFiles.IsEmpty() && !OutputValue.FilePaths.IsEmpty())
+        if ((Descriptor.Kind == EAIMediaPreviewMediaKind::FrameSequence
+            || (Descriptor.Kind == EAIMediaPreviewMediaKind::Image && Descriptor.SequenceFiles.Num() > 1))
+            && Descriptor.SequenceFiles.IsEmpty()
+            && !OutputValue.FilePaths.IsEmpty())
         {
             Descriptor.SequenceFiles = OutputValue.FilePaths;
+        }
+
+        if (Descriptor.Kind == EAIMediaPreviewMediaKind::Image
+            && !Descriptor.SequenceFiles.IsEmpty()
+            && Descriptor.PreviewFilePath.IsEmpty())
+        {
+            Descriptor.PreviewFilePath = Descriptor.SequenceFiles[0];
         }
 
         if (Descriptor.Kind == EAIMediaPreviewMediaKind::Video && Descriptor.PreviewPosterFilePath.IsEmpty())
@@ -907,6 +1020,23 @@ namespace
             FMath::Max(64, Resolution.Y));
     }
 
+    int32 GetImageGenerationCount(const UAIMediaImageGenerationNode* Node)
+    {
+        return FMath::Clamp(Node ? Node->ImageCount : 1, 1, 4);
+    }
+
+    FString BuildIndexedImageOutputPath(const FString& BaseOutputDirectory, const FString& OutputFileName, int32 ImageIndex, int32 ImageCount)
+    {
+        const FString BaseName = FPaths::GetBaseFilename(OutputFileName, false);
+        const FString Extension = FPaths::GetExtension(OutputFileName, true);
+        if (ImageCount <= 1)
+        {
+            return BaseOutputDirectory / OutputFileName;
+        }
+
+        return BaseOutputDirectory / FString::Printf(TEXT("%s_%02d%s"), *BaseName, ImageIndex + 1, *Extension);
+    }
+
     FString ResolveImageGenerationModel(const UAIMediaImageGenerationNode* Node, const UAIMediaEditorSettings* Settings)
     {
         if (Node && Node->Model == EAIMediaImageGenerationModel::GPTimage2Pro)
@@ -962,7 +1092,8 @@ namespace
 
     TSharedPtr<FJsonObject> BuildGeminiImageGenerationRequest(
         const FString& Prompt,
-        const TArray<FString>& ReferenceImagePaths)
+        const TArray<FString>& ReferenceImagePaths,
+        int32 ImageCount)
     {
         TArray<TSharedPtr<FJsonValue>> Parts;
         Parts.Add(MakeShared<FJsonValueObject>(MakeShared<FJsonObject>()));
@@ -994,6 +1125,7 @@ namespace
             {
                 MakeShared<FJsonValueString>(TEXT("IMAGE"))
             });
+        GenerationConfig->SetNumberField(TEXT("candidateCount"), FMath::Clamp(ImageCount, 1, 4));
 
         TSharedPtr<FJsonObject> RequestBody = MakeShared<FJsonObject>();
         RequestBody->SetArrayField(
@@ -1005,7 +1137,7 @@ namespace
         return RequestBody;
     }
 
-    bool TryExtractGeminiImageBytes(const FString& ResponseBody, TArray<uint8>& OutImageBytes, FString& OutErrorMessage)
+    bool TryExtractGeminiImageBytes(const FString& ResponseBody, TArray<TArray<uint8>>& OutImageBytesArray, FString& OutErrorMessage)
     {
         const TSharedPtr<FJsonObject> ResponseJson = ParseJsonObject(ResponseBody);
         if (!ResponseJson.IsValid())
@@ -1066,9 +1198,11 @@ namespace
                     continue;
                 }
 
-                if (FBase64::Decode(EncodedImage, OutImageBytes) && !OutImageBytes.IsEmpty())
+                TArray<uint8> DecodedBytes;
+                if (FBase64::Decode(EncodedImage, DecodedBytes) && !DecodedBytes.IsEmpty())
                 {
-                    return true;
+                    OutImageBytesArray.Add(MoveTemp(DecodedBytes));
+                    continue;
                 }
 
                 OutErrorMessage = TEXT("Gemini image response returned invalid inline image data.");
@@ -1076,8 +1210,13 @@ namespace
             }
         }
 
-        OutErrorMessage = TEXT("Gemini image response did not include any inline image data.");
-        return false;
+        if (OutImageBytesArray.IsEmpty())
+        {
+            OutErrorMessage = TEXT("Gemini image response did not include any inline image data.");
+            return false;
+        }
+
+        return true;
     }
 
     TArray<FAIMediaImageReferenceInput> CollectImageGenerationReferenceInputs(
@@ -1783,6 +1922,34 @@ namespace
 
         double FrameRate = 0.0;
         return TryParseFractionalValue(StdOut, FrameRate) ? FrameRate : 0.0;
+    }
+
+    FString GenerateVideoPosterFrame(const FString& FFmpegExecutable, const FString& VideoPath, const FString& CacheDirectory)
+    {
+        if (FFmpegExecutable.IsEmpty() || VideoPath.IsEmpty() || !FPaths::FileExists(FFmpegExecutable) || !FPaths::FileExists(VideoPath))
+        {
+            return FString();
+        }
+
+        const FString PosterDirectory = CacheDirectory / TEXT("ImportedVideoPosters");
+        IFileManager::Get().MakeDirectory(*PosterDirectory, true);
+
+        const FString VideoStem = FPaths::GetBaseFilename(VideoPath);
+        const uint32 PathHash = GetTypeHash(VideoPath);
+        const FString PosterPath = PosterDirectory / FString::Printf(TEXT("%s_%08x.png"), *VideoStem, PathHash);
+        const FString ProgressPath = PosterDirectory / FString::Printf(TEXT("%s_%08x.progress"), *VideoStem, PathHash);
+
+        DeleteFileWithRetries(PosterPath);
+        IFileManager::Get().Delete(*ProgressPath, false, true, true);
+
+        FString StdOut;
+        FString StdErr;
+        const FString Args = BuildFFmpegSnapshotArguments(VideoPath, 0, ProgressPath, PosterPath);
+        int32 ReturnCode = INDEX_NONE;
+        FPlatformProcess::ExecProcess(*FFmpegExecutable, *Args, &ReturnCode, &StdOut, &StdErr);
+        IFileManager::Get().Delete(*ProgressPath, false, true, true);
+
+        return (ReturnCode == 0 && FPaths::FileExists(PosterPath)) ? PosterPath : FString();
     }
 
     double ResolveExecutionFrameRate(const UAIMediaMediaIONode* Node, const FAIMediaExecutionValue& InputValue)
@@ -2667,8 +2834,16 @@ FAIMediaExecutionValue UAIMediaEditorSubsystem::GatherInputValue(const FAIMediaW
                         else if (ResolvedValue.DataType == EAIMediaDataType::Image)
                         {
                             ResolvedPreviewInfo.PreviewKind = EAIMediaPreviewMediaKind::Image;
+                            ResolvedPreviewInfo.PreviewSequenceFiles = IsImageGalleryValue(ResolvedValue)
+                                ? ResolvedValue.FilePaths
+                                : TArray<FString>{};
                             ResolvedPreviewInfo.PreviewFilePath = DescribeFirstPath(ResolvedValue.FilePaths);
                         }
+                    }
+
+                    if (const UAIMediaImageGenerationNode* ImageGenerationNode = Cast<UAIMediaImageGenerationNode>(SourceNode))
+                    {
+                        ApplyImageGenerationOutputSelection(ImageGenerationNode, LinkedPin->PinName, ResolvedValue, &ResolvedPreviewInfo);
                     }
                 }
             }
@@ -2807,14 +2982,26 @@ bool UAIMediaEditorSubsystem::ResolveNodeOutputValue(const UAIMediaWorkflowAsset
             OutValue.FilePaths.Add(Snapshot->PrimaryPath);
         }
 
+        if (const UAIMediaImageGenerationNode* ImageGenerationNode = Cast<UAIMediaImageGenerationNode>(Node))
+        {
+            ApplyImageGenerationOutputSelection(ImageGenerationNode, OutputPinName, OutValue, &OutPreviewInfo);
+        }
+        NormalizeImageGenerationGalleryOutput(Node, OutValue, &OutPreviewInfo);
+
         OutPreviewInfo.Status = EAIMediaNodeExecutionStatus::Succeeded;
         OutPreviewInfo.ProgressPercent = 100.f;
         OutPreviewInfo.CurrentStage = TEXT("Completed");
         OutPreviewInfo.StatusText = TEXT("Completed");
         OutPreviewInfo.UpdatedAt = Snapshot->UpdatedAt;
         OutPreviewInfo.OutputPath = Snapshot->PrimaryPath;
-        OutPreviewInfo.PreviewKind = Snapshot->PreviewKind;
-        OutPreviewInfo.PreviewSequenceFiles = Snapshot->ResolvedFiles;
+        if (OutPreviewInfo.PreviewKind == EAIMediaPreviewMediaKind::None)
+        {
+            OutPreviewInfo.PreviewKind = Snapshot->PreviewKind;
+        }
+        if (OutPreviewInfo.PreviewSequenceFiles.IsEmpty())
+        {
+            OutPreviewInfo.PreviewSequenceFiles = Snapshot->ResolvedFiles;
+        }
         OutPreviewInfo.PreviewPosterFilePath = Snapshot->PosterPath;
 
         int32 SelectedFrameIndex = 0;
@@ -2823,13 +3010,21 @@ bool UAIMediaEditorSubsystem::ResolveNodeOutputValue(const UAIMediaWorkflowAsset
             SelectedFrameIndex = ViewState->SelectedFrameIndex;
         }
 
-        if (Snapshot->PreviewKind == EAIMediaPreviewMediaKind::FrameSequence && !Snapshot->ResolvedFiles.IsEmpty())
+        const bool bHasSelectableImageGallery =
+            OutPreviewInfo.PreviewKind == EAIMediaPreviewMediaKind::Image
+            && OutPreviewInfo.PreviewSequenceFiles.Num() > 1;
+        if ((OutPreviewInfo.PreviewKind == EAIMediaPreviewMediaKind::FrameSequence || bHasSelectableImageGallery)
+            && !OutPreviewInfo.PreviewSequenceFiles.IsEmpty())
         {
-            const int32 ClampedIndex = FMath::Clamp(SelectedFrameIndex, 0, Snapshot->ResolvedFiles.Num() - 1);
+            const int32 ClampedIndex = FMath::Clamp(SelectedFrameIndex, 0, OutPreviewInfo.PreviewSequenceFiles.Num() - 1);
             OutPreviewInfo.PreviewFrameIndex = ClampedIndex;
-            OutPreviewInfo.PreviewFilePath = Snapshot->ResolvedFiles[ClampedIndex];
+            OutPreviewInfo.PreviewFilePath = OutPreviewInfo.PreviewSequenceFiles[ClampedIndex];
+            if (bHasSelectableImageGallery)
+            {
+                OutValue.Metadata.FindOrAdd(TEXT("image_index")) = LexToString(ClampedIndex);
+            }
         }
-        else
+        else if (OutPreviewInfo.PreviewFilePath.IsEmpty())
         {
             OutPreviewInfo.PreviewFrameIndex = 0;
             OutPreviewInfo.PreviewFilePath = !Snapshot->PreviewPath.IsEmpty()
@@ -2906,7 +3101,7 @@ bool UAIMediaEditorSubsystem::ResolveNodeOutputValue(const UAIMediaWorkflowAsset
 
 void UAIMediaEditorSubsystem::PersistOfflineOutputSnapshot(UAIMediaWorkflowAsset* WorkflowAsset, UAIMediaGraphNode* Node, const FAIMediaExecutionValue& OutputValue, const FString& OutputPath, const FAIMediaJob& Job)
 {
-    if (!WorkflowAsset || !Node || Node->IsRealtimeNode() || Job.Status != EAIMediaNodeExecutionStatus::Succeeded)
+    if (!WorkflowAsset || !Node || Node->IsRealtimeNode() || !OutputValue.HasPayload())
     {
         return;
     }
@@ -3603,6 +3798,91 @@ void UAIMediaEditorSubsystem::BroadcastNodeRefreshRequested(const FAIMediaNodeRe
     NodeRefreshRequested.Broadcast(Notification);
 }
 
+void UAIMediaEditorSubsystem::PublishPartialNodeOutput(const FGuid& JobId, const FAIMediaExecutionValue& OutputValue, const FString& OutputPath, float Progress, const FString& StatusText)
+{
+    FAIMediaJob* Job = Jobs.FindByPredicate([&JobId](const FAIMediaJob& Item)
+    {
+        return Item.JobId == JobId;
+    });
+    if (!Job)
+    {
+        return;
+    }
+
+    const FAIMediaPreviewDescriptor PreviewDescriptor = BuildPreviewDescriptor(OutputValue, OutputPath);
+    UpdateNodeProgress(
+        JobId,
+        EAIMediaNodeExecutionStatus::Running,
+        Progress,
+        TEXT("Generating"),
+        StatusText,
+        FString(),
+        OutputPath,
+        PreviewDescriptor.PreviewFilePath,
+        PreviewDescriptor.Kind,
+        PreviewDescriptor.SequenceFiles,
+        PreviewDescriptor.PreviewPosterFilePath,
+        true);
+
+    for (FAIMediaWorkflowRun& Run : WorkflowRuns)
+    {
+        if (!Run.WorkflowAsset.IsValid() || Run.WorkflowAsset->GetPathName() != Job->WorkflowPath)
+        {
+            continue;
+        }
+
+        UAIMediaGraphNode* TargetNode = nullptr;
+        for (const TWeakObjectPtr<UAIMediaGraphNode>& WeakNode : Run.Nodes)
+        {
+            if (WeakNode.IsValid() && WeakNode->NodeGuid == Job->NodeId)
+            {
+                TargetNode = WeakNode.Get();
+                break;
+            }
+        }
+
+        Run.Outputs.Add(Job->NodeId, OutputValue);
+
+        if (TargetNode && !TargetNode->IsRealtimeNode())
+        {
+            PersistOfflineOutputSnapshot(Run.WorkflowAsset.Get(), TargetNode, OutputValue, OutputPath, *Job);
+
+            TArray<UAIMediaGraphNode*> RealtimeNodesToRefresh;
+            CollectDirectRealtimeDownstreamNodesForExecution(TargetNode, RealtimeNodesToRefresh);
+            for (UAIMediaGraphNode* RealtimeNode : RealtimeNodesToRefresh)
+            {
+                if (!RealtimeNode)
+                {
+                    continue;
+                }
+
+                ExecuteNodeOnly(Run.WorkflowAsset.Get(), RealtimeNode);
+                if (!IsRealtimeNodeDisplayReady(Run.WorkflowAsset.Get(), RealtimeNode) && !OutputPath.IsEmpty())
+                {
+                    QueuePreviewNodeRefresh(Run.WorkflowAsset.Get(), RealtimeNode, OutputPath);
+                }
+            }
+        }
+        break;
+    }
+
+    PersistJobSnapshot(*Job);
+
+    FAIMediaNodeRefreshNotification SourceNotification;
+    SourceNotification.JobId = Job->JobId;
+    SourceNotification.NodeId = Job->NodeId;
+    SourceNotification.SourceNodeId = Job->NodeId;
+    SourceNotification.WorkflowPath = Job->WorkflowPath;
+    SourceNotification.Status = Job->Status;
+    SourceNotification.OutputPath = Job->OutputPath;
+    SourceNotification.PreviewFilePath = Job->PreviewFilePath;
+    SourceNotification.PreviewPosterFilePath = Job->PreviewPosterFilePath;
+    SourceNotification.PreviewKind = Job->PreviewKind;
+    SourceNotification.PreviewSequenceFiles = Job->PreviewSequenceFiles;
+    SourceNotification.UpdatedAt = Job->UpdatedAt;
+    BroadcastNodeRefreshRequested(SourceNotification);
+}
+
 void UAIMediaEditorSubsystem::FailNodeExecution(const FGuid& JobId, const FString& ErrorMessage)
 {
     CompleteNodeExecution(JobId, false, FAIMediaExecutionValue{}, ErrorMessage, FString());
@@ -3688,10 +3968,10 @@ FAIMediaExecutionValue UAIMediaEditorSubsystem::ExecuteImmediateNode(UAIMediaGra
             Result.DataType = EAIMediaDataType::Video;
             Result.FilePaths = { MediaNode->SourceFile.FilePath };
             Result.Metadata.Add(TEXT("video_extension"), FPaths::GetExtension(MediaNode->SourceFile.FilePath, true));
-            if (!Settings->FFmpegExecutable.FilePath.IsEmpty() && FPaths::FileExists(Settings->FFmpegExecutable.FilePath))
+            if (const FString FFmpegExecutable = ResolveFFmpegExecutablePath(); !FFmpegExecutable.IsEmpty())
             {
-                const double VideoDuration = QueryVideoDurationSeconds(Settings->FFmpegExecutable.FilePath, MediaNode->SourceFile.FilePath);
-                const double VideoFrameRate = QueryVideoFrameRate(Settings->FFmpegExecutable.FilePath, MediaNode->SourceFile.FilePath);
+                const double VideoDuration = QueryVideoDurationSeconds(FFmpegExecutable, MediaNode->SourceFile.FilePath);
+                const double VideoFrameRate = QueryVideoFrameRate(FFmpegExecutable, MediaNode->SourceFile.FilePath);
                 if (VideoDuration > 0.0)
                 {
                     Result.Metadata.Add(TEXT("duration_seconds"), FormatMetadataDouble(VideoDuration));
@@ -3699,6 +3979,12 @@ FAIMediaExecutionValue UAIMediaEditorSubsystem::ExecuteImmediateNode(UAIMediaGra
                 if (VideoFrameRate > 0.0)
                 {
                     Result.Metadata.Add(TEXT("frame_rate"), FormatMetadataDouble(VideoFrameRate));
+                }
+
+                const FString PosterFramePath = GenerateVideoPosterFrame(FFmpegExecutable, MediaNode->SourceFile.FilePath, CacheDirectory);
+                if (!PosterFramePath.IsEmpty())
+                {
+                    Result.Metadata.Add(TEXT("poster_frame_path"), PosterFramePath);
                 }
             }
             OutOutputPath = MediaNode->SourceFile.FilePath;
@@ -4319,10 +4605,12 @@ void UAIMediaEditorSubsystem::BeginImageGenerationJob(const FGuid& RunId, const 
         : ResolveProjectRelativeDirectory(Settings->ExportDirectory);
     IFileManager::Get().MakeDirectory(*BaseOutputDirectory, true);
 
+    const int32 ImageCount = GetImageGenerationCount(Node);
     const FString DefaultStem = Node->Operation == EAIMediaImageGenerationOperation::ImageToImage
         ? TEXT("generated_edit")
         : TEXT("generated_image");
-    const FString OutputPath = BaseOutputDirectory / GetOrDefaultOutputName(Node, DefaultStem, TEXT(".png"));
+    const FString OutputFileName = GetOrDefaultOutputName(Node, DefaultStem, TEXT(".png"));
+    const FString OutputPath = BuildIndexedImageOutputPath(BaseOutputDirectory, OutputFileName, 0, ImageCount);
 
     const UAIMediaWorkflowAsset* WorkflowAsset = Cast<UAIMediaWorkflowAsset>(Node->GetOuter());
     const TArray<FAIMediaImageReferenceInput> ReferenceInputs = CollectImageGenerationReferenceInputs(WorkflowAsset, Node, InputValue);
@@ -4355,37 +4643,81 @@ void UAIMediaEditorSubsystem::BeginImageGenerationJob(const FGuid& RunId, const 
     }
 
     const int32 SourceReferenceCount = ReferenceImagePaths.Num();
-    const auto FinalizeGeneratedImage = [this, JobId, OutputPath, Prompt, ResolvedPrompt, Model, ImageSize, SourceReferenceCount](const TArray<uint8>& ImageBytes, const FString& RevisedPrompt)
+    const TSharedRef<TArray<FString>, ESPMode::ThreadSafe> SavedGeneratedImagePaths = MakeShared<TArray<FString>, ESPMode::ThreadSafe>();
+    const auto BuildGeneratedOutputValue = [Prompt, ResolvedPrompt, Model, ImageSize, SourceReferenceCount](const TArray<FString>& SavedOutputPaths, const FString& RevisedPrompt)
     {
-        if (ImageBytes.IsEmpty())
-        {
-            FailNodeExecution(JobId, TEXT("Image Generation response did not include image bytes."));
-            return;
-        }
-
-        if (!FFileHelper::SaveArrayToFile(ImageBytes, *OutputPath))
-        {
-            FailNodeExecution(JobId, FString::Printf(TEXT("Failed to save generated image to %s."), *OutputPath));
-            return;
-        }
-
         FAIMediaExecutionValue OutputValue;
         OutputValue.DataType = EAIMediaDataType::Image;
-        OutputValue.FilePaths = { OutputPath };
+        OutputValue.FilePaths = SavedOutputPaths;
         OutputValue.Metadata.Add(TEXT("prompt"), Prompt);
         OutputValue.Metadata.Add(TEXT("resolved_prompt"), ResolvedPrompt);
         OutputValue.Metadata.Add(TEXT("model"), Model);
         OutputValue.Metadata.Add(TEXT("size"), ImageSize);
+        OutputValue.Metadata.Add(TEXT("image_count"), LexToString(SavedOutputPaths.Num()));
         OutputValue.Metadata.Add(TEXT("source_reference_count"), LexToString(SourceReferenceCount));
         if (!RevisedPrompt.IsEmpty())
         {
             OutputValue.Metadata.Add(TEXT("revised_prompt"), RevisedPrompt);
         }
+        return OutputValue;
+    };
+    const auto SaveGeneratedImages = [this, JobId, BaseOutputDirectory, OutputFileName, ImageCount, SavedGeneratedImagePaths, BuildGeneratedOutputValue](const TArray<TArray<uint8>>& ImageBytesArray, const FString& RevisedPrompt, bool bCompleteAfterSave)
+    {
+        if (ImageBytesArray.IsEmpty())
+        {
+            FailNodeExecution(JobId, TEXT("Image Generation response did not include image bytes."));
+            return false;
+        }
 
-        CompleteNodeExecution(JobId, true, OutputValue, FString(), OutputPath);
+        const int32 SaveCount = FMath::Min(ImageBytesArray.Num(), FMath::Max(0, ImageCount - SavedGeneratedImagePaths->Num()));
+        for (int32 Index = 0; Index < SaveCount; ++Index)
+        {
+            const TArray<uint8>& ImageBytes = ImageBytesArray[Index];
+            if (ImageBytes.IsEmpty())
+            {
+                continue;
+            }
+
+            const int32 SavedIndex = SavedGeneratedImagePaths->Num();
+            const FString IndexedOutputPath = BuildIndexedImageOutputPath(BaseOutputDirectory, OutputFileName, SavedIndex, ImageCount);
+            if (!FFileHelper::SaveArrayToFile(ImageBytes, *IndexedOutputPath))
+            {
+                FailNodeExecution(JobId, FString::Printf(TEXT("Failed to save generated image to %s."), *IndexedOutputPath));
+                return false;
+            }
+
+            SavedGeneratedImagePaths->Add(IndexedOutputPath);
+
+            const FAIMediaExecutionValue PartialOutputValue = BuildGeneratedOutputValue(*SavedGeneratedImagePaths, RevisedPrompt);
+            const float Progress = 10.f + (85.f * static_cast<float>(SavedGeneratedImagePaths->Num()) / static_cast<float>(FMath::Max(ImageCount, 1)));
+            PublishPartialNodeOutput(
+                JobId,
+                PartialOutputValue,
+                (*SavedGeneratedImagePaths)[0],
+                FMath::Clamp(Progress, 10.f, 95.f),
+                FString::Printf(TEXT("Generated %d/%d image%s"), SavedGeneratedImagePaths->Num(), ImageCount, SavedGeneratedImagePaths->Num() == 1 ? TEXT("") : TEXT("s")));
+        }
+
+        if (SavedGeneratedImagePaths->IsEmpty())
+        {
+            FailNodeExecution(JobId, TEXT("Image Generation response did not produce any savable images."));
+            return false;
+        }
+
+        if (bCompleteAfterSave)
+        {
+            const FAIMediaExecutionValue OutputValue = BuildGeneratedOutputValue(*SavedGeneratedImagePaths, RevisedPrompt);
+            CompleteNodeExecution(JobId, true, OutputValue, FString(), (*SavedGeneratedImagePaths)[0]);
+        }
+
+        return true;
+    };
+    const auto FinalizeGeneratedImages = [SaveGeneratedImages](const TArray<TArray<uint8>>& ImageBytesArray, const FString& RevisedPrompt)
+    {
+        SaveGeneratedImages(ImageBytesArray, RevisedPrompt, true);
     };
 
-    const auto HandleOpenAIImageGenerationResponse = [this, JobId, OutputPath, FinalizeGeneratedImage](const FString& ResponseBody)
+    const auto HandleOpenAIImageGenerationResponse = [this, JobId, BaseOutputDirectory, OutputFileName, ImageCount, FinalizeGeneratedImages](const FString& ResponseBody)
     {
         const TSharedPtr<FJsonObject> ResponseJson = ParseJsonObject(ResponseBody);
         if (!ResponseJson.IsValid() || !ResponseJson->HasTypedField<EJson::Array>(TEXT("data")))
@@ -4404,91 +4736,155 @@ void UAIMediaEditorSubsystem::BeginImageGenerationJob(const FGuid& RunId, const 
             return;
         }
 
-        const TSharedPtr<FJsonObject> FirstImageObject = DataArray[0].IsValid() ? DataArray[0]->AsObject() : nullptr;
-        if (!FirstImageObject.IsValid())
+        FString RevisedPrompt;
+        TArray<TArray<uint8>> DecodedImages;
+        TArray<FString> RemoteImageUrls;
+        const int32 DecodeCount = FMath::Min(DataArray.Num(), ImageCount);
+        for (int32 Index = 0; Index < DecodeCount; ++Index)
         {
-            FailNodeExecution(JobId, TEXT("Image Generation response returned an invalid image payload."));
+            const TSharedPtr<FJsonObject> ImageObject = DataArray[Index].IsValid() ? DataArray[Index]->AsObject() : nullptr;
+            if (!ImageObject.IsValid())
+            {
+                continue;
+            }
+
+            if (RevisedPrompt.IsEmpty() && ImageObject->HasField(TEXT("revised_prompt")))
+            {
+                RevisedPrompt = ImageObject->GetStringField(TEXT("revised_prompt"));
+            }
+
+            FString Base64Image;
+            if (ImageObject->TryGetStringField(TEXT("b64_json"), Base64Image) && !Base64Image.IsEmpty())
+            {
+                TArray<uint8> DecodedBytes;
+                if (!FBase64::Decode(Base64Image, DecodedBytes))
+                {
+                    FailNodeExecution(JobId, TEXT("Image Generation returned invalid base64 image data."));
+                    return;
+                }
+
+                DecodedImages.Add(MoveTemp(DecodedBytes));
+                continue;
+            }
+
+            FString RemoteImageUrl;
+            if (ImageObject->TryGetStringField(TEXT("url"), RemoteImageUrl) && !RemoteImageUrl.IsEmpty())
+            {
+                RemoteImageUrls.Add(RemoteImageUrl);
+            }
+        }
+
+        if (!DecodedImages.IsEmpty() && RemoteImageUrls.IsEmpty())
+        {
+            FinalizeGeneratedImages(DecodedImages, RevisedPrompt);
             return;
         }
 
-        const FString RevisedPrompt = FirstImageObject->HasField(TEXT("revised_prompt"))
-            ? FirstImageObject->GetStringField(TEXT("revised_prompt"))
-            : FString();
-
-        FString Base64Image;
-        if (FirstImageObject->TryGetStringField(TEXT("b64_json"), Base64Image) && !Base64Image.IsEmpty())
+        if (!RemoteImageUrls.IsEmpty())
         {
-            TArray<uint8> DecodedBytes;
-            if (!FBase64::Decode(Base64Image, DecodedBytes))
+            const TSharedRef<TArray<TArray<uint8>>, ESPMode::ThreadSafe> DownloadedImages = MakeShared<TArray<TArray<uint8>>, ESPMode::ThreadSafe>(DecodedImages);
+            const TSharedRef<TArray<FString>, ESPMode::ThreadSafe> PendingUrls = MakeShared<TArray<FString>, ESPMode::ThreadSafe>(RemoteImageUrls);
+            const int32 TotalImageCount = FMath::Min(ImageCount, DownloadedImages->Num() + PendingUrls->Num());
+            const TSharedRef<TFunction<void(int32)>, ESPMode::ThreadSafe> DownloadNextImage =
+                MakeShared<TFunction<void(int32)>, ESPMode::ThreadSafe>();
+
+            *DownloadNextImage = [this, JobId, BaseOutputDirectory, OutputFileName, RevisedPrompt, FinalizeGeneratedImages, DownloadedImages, PendingUrls, TotalImageCount, DownloadNextImage](int32 UrlIndex)
             {
-                FailNodeExecution(JobId, TEXT("Image Generation returned invalid base64 image data."));
-                return;
-            }
+                if (UrlIndex >= PendingUrls->Num())
+                {
+                    if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
+                    {
+                        return Candidate.JobId == JobId;
+                    }))
+                    {
+                        ActiveExecution->HttpRequest.Reset();
+                    }
 
-            FinalizeGeneratedImage(DecodedBytes, RevisedPrompt);
-            return;
-        }
+                    FinalizeGeneratedImages(*DownloadedImages, RevisedPrompt);
+                    return;
+                }
 
-        FString RemoteImageUrl;
-        if (FirstImageObject->TryGetStringField(TEXT("url"), RemoteImageUrl) && !RemoteImageUrl.IsEmpty())
-        {
-            TSharedRef<IHttpRequest, ESPMode::ThreadSafe> DownloadRequest = FHttpModule::Get().CreateRequest();
-            DownloadRequest->SetURL(RemoteImageUrl);
-            DownloadRequest->SetVerb(TEXT("GET"));
+                TSharedRef<IHttpRequest, ESPMode::ThreadSafe> DownloadRequest = FHttpModule::Get().CreateRequest();
+                DownloadRequest->SetURL((*PendingUrls)[UrlIndex]);
+                DownloadRequest->SetVerb(TEXT("GET"));
 
-            if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
-            {
-                return Candidate.JobId == JobId;
-            }))
-            {
-                ActiveExecution->HttpRequest = DownloadRequest;
-            }
-
-            UpdateNodeProgress(JobId, EAIMediaNodeExecutionStatus::Running, 80.f, TEXT("Downloading"), TEXT("Downloading generated image"), FString(), OutputPath);
-
-            DownloadRequest->OnProcessRequestComplete().BindLambda([this, JobId, RevisedPrompt, FinalizeGeneratedImage](FHttpRequestPtr RequestPtr, FHttpResponsePtr ResponsePtr, bool bConnectedSuccessfully)
-            {
                 if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
                 {
                     return Candidate.JobId == JobId;
                 }))
                 {
-                    ActiveExecution->HttpRequest.Reset();
+                    ActiveExecution->HttpRequest = DownloadRequest;
                 }
 
-                if (!bConnectedSuccessfully || !ResponsePtr.IsValid())
+                const int32 DownloadedCount = DownloadedImages->Num();
+                const int32 DisplayIndex = FMath::Clamp(DownloadedCount + 1, 1, FMath::Max(TotalImageCount, 1));
+                const float Progress = TotalImageCount > 0
+                    ? (80.f + (15.f * static_cast<float>(DownloadedCount) / static_cast<float>(TotalImageCount)))
+                    : 80.f;
+                UpdateNodeProgress(
+                    JobId,
+                    EAIMediaNodeExecutionStatus::Running,
+                    Progress,
+                    TEXT("Downloading"),
+                    FString::Printf(TEXT("Downloading generated image %d/%d"), DisplayIndex, FMath::Max(TotalImageCount, 1)),
+                    FString(),
+                    BuildIndexedImageOutputPath(BaseOutputDirectory, OutputFileName, DownloadedCount, FMath::Max(TotalImageCount, 1)));
+
+                DownloadRequest->OnProcessRequestComplete().BindLambda([this, JobId, RevisedPrompt, DownloadedImages, DownloadNextImage, UrlIndex](FHttpRequestPtr RequestPtr, FHttpResponsePtr ResponsePtr, bool bConnectedSuccessfully) mutable
                 {
-                    FailNodeExecution(JobId, TEXT("Failed to download generated image."));
-                    return;
-                }
+                    if (!bConnectedSuccessfully || !ResponsePtr.IsValid())
+                    {
+                        if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
+                        {
+                            return Candidate.JobId == JobId;
+                        }))
+                        {
+                            ActiveExecution->HttpRequest.Reset();
+                        }
 
-                if (ResponsePtr->GetResponseCode() >= 400)
-                {
-                    FailNodeExecution(JobId, FString::Printf(TEXT("Generated image download failed with HTTP %d."), ResponsePtr->GetResponseCode()));
-                    return;
-                }
+                        FailNodeExecution(JobId, TEXT("Failed to download generated image."));
+                        return;
+                    }
 
-                FinalizeGeneratedImage(ResponsePtr->GetContent(), RevisedPrompt);
-            });
+                    if (ResponsePtr->GetResponseCode() >= 400)
+                    {
+                        if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
+                        {
+                            return Candidate.JobId == JobId;
+                        }))
+                        {
+                            ActiveExecution->HttpRequest.Reset();
+                        }
 
-            DownloadRequest->ProcessRequest();
+                        FailNodeExecution(JobId, FString::Printf(TEXT("Generated image download failed with HTTP %d."), ResponsePtr->GetResponseCode()));
+                        return;
+                    }
+
+                    DownloadedImages->Add(ResponsePtr->GetContent());
+                    (*DownloadNextImage)(UrlIndex + 1);
+                });
+
+                DownloadRequest->ProcessRequest();
+            };
+
+            (*DownloadNextImage)(0);
             return;
         }
 
         FailNodeExecution(JobId, TEXT("Image Generation response did not include b64_json or url."));
     };
 
-    const auto HandleGeminiImageGenerationResponse = [this, JobId, FinalizeGeneratedImage](const FString& ResponseBody)
+    const auto HandleGeminiImageGenerationResponse = [this, JobId, FinalizeGeneratedImages](const FString& ResponseBody)
     {
-        TArray<uint8> DecodedBytes;
+        TArray<TArray<uint8>> DecodedImages;
         FString ErrorMessage;
-        if (!TryExtractGeminiImageBytes(ResponseBody, DecodedBytes, ErrorMessage))
+        if (!TryExtractGeminiImageBytes(ResponseBody, DecodedImages, ErrorMessage))
         {
             FailNodeExecution(JobId, ErrorMessage);
             return;
         }
 
-        FinalizeGeneratedImage(DecodedBytes, FString());
+        FinalizeGeneratedImages(DecodedImages, FString());
     };
 
     FAIMediaActiveExecution Execution;
@@ -4505,272 +4901,342 @@ void UAIMediaEditorSubsystem::BeginImageGenerationJob(const FGuid& RunId, const 
 
     if (IsGeminiImageGenerationModel(Node))
     {
-        const TSharedPtr<FJsonObject> Body = BuildGeminiImageGenerationRequest(ResolvedPrompt, ReferenceImagePaths);
-
-        FString BodyString;
-        const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&BodyString);
-        FJsonSerializer::Serialize(Body.ToSharedRef(), Writer);
-
         const FString RequestUrl = FString::Printf(TEXT("%s/v1beta/models/%s:generateContent?key=%s"), *BaseUrl, *Model, *ApiKey);
-        TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = FHttpModule::Get().CreateRequest();
-        Request->SetURL(RequestUrl);
-        Request->SetVerb(TEXT("POST"));
-        Request->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
-        Request->SetTimeout(RequestTimeoutSeconds);
-        Request->SetActivityTimeout(RequestTimeoutSeconds);
-        Request->SetContentAsString(BodyString);
-
         Execution.MaxAttempts = 2;
-        Execution.HttpRequest = Request;
         ActiveExecutions.Add(MoveTemp(Execution));
 
-        UpdateNodeProgress(
-            JobId,
-            EAIMediaNodeExecutionStatus::Running,
-            Node->Operation == EAIMediaImageGenerationOperation::ImageToImage ? 15.f : 10.f,
-            Node->Operation == EAIMediaImageGenerationOperation::ImageToImage ? TEXT("Uploading") : TEXT("Submitting"),
-            Node->Operation == EAIMediaImageGenerationOperation::ImageToImage
-                ? FString::Printf(TEXT("Uploading %d reference image%s (attempt 1/2)"), SourceReferenceCount, SourceReferenceCount == 1 ? TEXT("") : TEXT("s"))
-                : TEXT("Submitting Gemini image request (attempt 1/2)"),
-            FString(),
-            OutputPath);
+        const int32 RequestedImageCount = FMath::Max(ImageCount, 1);
+        const TSharedRef<TFunction<void(int32, int32)>, ESPMode::ThreadSafe> SubmitSingleGeminiRequest =
+            MakeShared<TFunction<void(int32, int32)>, ESPMode::ThreadSafe>();
 
-        Request->OnProcessRequestComplete().BindLambda([this, JobId, RequestUrl, BodyString, HandleGeminiImageGenerationResponse, RequestTimeoutSeconds](FHttpRequestPtr HttpRequest, FHttpResponsePtr HttpResponse, bool bConnectedSuccessfully)
+        *SubmitSingleGeminiRequest = [this, JobId, ResolvedPrompt, ReferenceImagePaths, RequestUrl, RequestTimeoutSeconds, RequestedImageCount, SourceReferenceCount, Node, SaveGeneratedImages, SubmitSingleGeminiRequest](int32 ImageIndex, int32 AttemptNumber)
         {
-            FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
+            const TSharedPtr<FJsonObject> Body = BuildGeminiImageGenerationRequest(ResolvedPrompt, ReferenceImagePaths, 1);
+
+            FString BodyString;
+            const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&BodyString);
+            FJsonSerializer::Serialize(Body.ToSharedRef(), Writer);
+
+            TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = FHttpModule::Get().CreateRequest();
+            Request->SetURL(RequestUrl);
+            Request->SetVerb(TEXT("POST"));
+            Request->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
+            Request->SetTimeout(RequestTimeoutSeconds);
+            Request->SetActivityTimeout(RequestTimeoutSeconds);
+            Request->SetContentAsString(BodyString);
+
+            if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
             {
                 return Candidate.JobId == JobId;
+            }))
+            {
+                ActiveExecution->HttpRequest = Request;
+                ActiveExecution->CurrentAttempt = AttemptNumber;
+                ActiveExecution->MaxAttempts = 2;
+                ActiveExecution->AttemptStartedSeconds = FPlatformTime::Seconds();
+            }
+
+            const float ProgressBase = RequestedImageCount > 0
+                ? (static_cast<float>(ImageIndex) / static_cast<float>(RequestedImageCount)) * 80.f
+                : 0.f;
+            UpdateNodeProgress(
+                JobId,
+                EAIMediaNodeExecutionStatus::Running,
+                FMath::Clamp((Node->Operation == EAIMediaImageGenerationOperation::ImageToImage ? 15.f : 10.f) + ProgressBase, 10.f, 89.f),
+                AttemptNumber > 1 ? TEXT("Retrying") : (Node->Operation == EAIMediaImageGenerationOperation::ImageToImage ? TEXT("Uploading") : TEXT("Submitting")),
+                AttemptNumber > 1
+                    ? FString::Printf(TEXT("Retrying Gemini image %d/%d (attempt %d/2)"), ImageIndex + 1, RequestedImageCount, AttemptNumber)
+                    : (Node->Operation == EAIMediaImageGenerationOperation::ImageToImage
+                        ? FString::Printf(TEXT("Uploading Gemini image %d/%d with %d reference image%s"), ImageIndex + 1, RequestedImageCount, SourceReferenceCount, SourceReferenceCount == 1 ? TEXT("") : TEXT("s"))
+                        : FString::Printf(TEXT("Submitting Gemini image %d/%d"), ImageIndex + 1, RequestedImageCount)),
+                FString(),
+                FString());
+
+            Request->OnProcessRequestComplete().BindLambda([this, JobId, RequestUrl, BodyString, RequestTimeoutSeconds, RequestedImageCount, ImageIndex, AttemptNumber, SaveGeneratedImages, SubmitSingleGeminiRequest](FHttpRequestPtr HttpRequest, FHttpResponsePtr HttpResponse, bool bConnectedSuccessfully)
+            {
+                if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
+                {
+                    return Candidate.JobId == JobId;
+                }))
+                {
+                    ActiveExecution->HttpRequest.Reset();
+                }
+
+                const bool bCanRetry = AttemptNumber < 2 && (!bConnectedSuccessfully || !HttpResponse.IsValid());
+                if (bCanRetry)
+                {
+                    (*SubmitSingleGeminiRequest)(ImageIndex, AttemptNumber + 1);
+                    return;
+                }
+
+                if (!bConnectedSuccessfully || !HttpResponse.IsValid())
+                {
+                    FailNodeExecution(JobId, FString::Printf(TEXT("Failed to reach Gemini Image API. The request may have timed out after %.0f seconds. Url=%s"), RequestTimeoutSeconds, *RequestUrl));
+                    return;
+                }
+
+                const FString ResponseBody = HttpResponse->GetContentAsString();
+                if (HttpResponse->GetResponseCode() >= 400)
+                {
+                    const FString ErrorMessage = ExtractImageGenerationErrorMessage(ResponseBody);
+                    UE_LOG(LogTemp, Warning, TEXT("[AIMedia][ImageGeneration] Gemini failed Url=%s Body=%s Response=%s"),
+                        *RequestUrl,
+                        *LimitForDiagnostics(BodyString),
+                        *LimitForDiagnostics(ResponseBody));
+                    FailNodeExecution(JobId, ErrorMessage.IsEmpty()
+                        ? FString::Printf(TEXT("Gemini image request failed with HTTP %d."), HttpResponse->GetResponseCode())
+                        : ErrorMessage);
+                    return;
+                }
+
+                TArray<TArray<uint8>> DecodedImages;
+                FString ErrorMessage;
+                if (!TryExtractGeminiImageBytes(ResponseBody, DecodedImages, ErrorMessage))
+                {
+                    FailNodeExecution(JobId, ErrorMessage);
+                    return;
+                }
+
+                if (!SaveGeneratedImages(DecodedImages, FString(), ImageIndex + 1 >= RequestedImageCount))
+                {
+                    return;
+                }
+
+                if (ImageIndex + 1 < RequestedImageCount)
+                {
+                    (*SubmitSingleGeminiRequest)(ImageIndex + 1, 1);
+                }
             });
 
-            if (ActiveExecution)
-            {
-                ActiveExecution->HttpRequest.Reset();
-            }
+            Request->ProcessRequest();
+        };
 
-            const bool bCanRetry = ActiveExecution
-                && ActiveExecution->CurrentAttempt < ActiveExecution->MaxAttempts
-                && (!bConnectedSuccessfully || !HttpResponse.IsValid());
-
-            if (bCanRetry)
-            {
-                ActiveExecution->CurrentAttempt++;
-                ActiveExecution->AttemptStartedSeconds = FPlatformTime::Seconds();
-                ActiveExecution->AttemptStartProgressPercent = FMath::Max(ActiveExecution->AttemptStartProgressPercent, 45.f);
-
-                TSharedRef<IHttpRequest, ESPMode::ThreadSafe> RetryRequest = FHttpModule::Get().CreateRequest();
-                RetryRequest->SetURL(RequestUrl);
-                RetryRequest->SetVerb(TEXT("POST"));
-                RetryRequest->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
-                RetryRequest->SetTimeout(RequestTimeoutSeconds);
-                RetryRequest->SetActivityTimeout(RequestTimeoutSeconds);
-                RetryRequest->SetContentAsString(BodyString);
-
-                ActiveExecution->HttpRequest = RetryRequest;
-
-                UpdateNodeProgress(
-                    JobId,
-                    EAIMediaNodeExecutionStatus::Running,
-                    ActiveExecution->AttemptStartProgressPercent,
-                    TEXT("Retrying"),
-                    FString::Printf(TEXT("Retrying Gemini image request (attempt %d/%d)"), ActiveExecution->CurrentAttempt, ActiveExecution->MaxAttempts),
-                    FString(),
-                    ActiveExecution->OutputPath);
-
-                RetryRequest->OnProcessRequestComplete().BindLambda([this, JobId, RequestUrl, BodyString, HandleGeminiImageGenerationResponse, RequestTimeoutSeconds](FHttpRequestPtr RetryHttpRequest, FHttpResponsePtr RetryHttpResponse, bool bRetryConnectedSuccessfully)
-                {
-                    if (FAIMediaActiveExecution* RetryActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
-                    {
-                        return Candidate.JobId == JobId;
-                    }))
-                    {
-                        RetryActiveExecution->HttpRequest.Reset();
-                    }
-
-                    if (!bRetryConnectedSuccessfully || !RetryHttpResponse.IsValid())
-                    {
-                        FailNodeExecution(JobId, FString::Printf(TEXT("Failed to reach Gemini Image API after %d attempts. The request may have timed out after %.0f seconds. Url=%s"), 2, RequestTimeoutSeconds, *RequestUrl));
-                        return;
-                    }
-
-                    const FString RetryResponseBody = RetryHttpResponse->GetContentAsString();
-                    if (RetryHttpResponse->GetResponseCode() >= 400)
-                    {
-                        const FString RetryErrorMessage = ExtractImageGenerationErrorMessage(RetryResponseBody);
-                        UE_LOG(LogTemp, Warning, TEXT("[AIMedia][ImageGeneration] Gemini retry failed Url=%s Body=%s Response=%s"),
-                            *RequestUrl,
-                            *LimitForDiagnostics(BodyString),
-                            *LimitForDiagnostics(RetryResponseBody));
-                        FailNodeExecution(JobId, RetryErrorMessage.IsEmpty()
-                            ? FString::Printf(TEXT("Gemini image request failed with HTTP %d."), RetryHttpResponse->GetResponseCode())
-                            : RetryErrorMessage);
-                        return;
-                    }
-
-                    HandleGeminiImageGenerationResponse(RetryResponseBody);
-                });
-
-                RetryRequest->ProcessRequest();
-                return;
-            }
-
-            if (!bConnectedSuccessfully || !HttpResponse.IsValid())
-            {
-                FailNodeExecution(JobId, FString::Printf(TEXT("Failed to reach Gemini Image API. The request may have timed out after %.0f seconds. Url=%s"), RequestTimeoutSeconds, *RequestUrl));
-                return;
-            }
-
-            const FString ResponseBody = HttpResponse->GetContentAsString();
-            if (HttpResponse->GetResponseCode() >= 400)
-            {
-                const FString ErrorMessage = ExtractImageGenerationErrorMessage(ResponseBody);
-                UE_LOG(LogTemp, Warning, TEXT("[AIMedia][ImageGeneration] Gemini failed Url=%s Body=%s Response=%s"),
-                    *RequestUrl,
-                    *LimitForDiagnostics(BodyString),
-                    *LimitForDiagnostics(ResponseBody));
-                FailNodeExecution(JobId, ErrorMessage.IsEmpty()
-                    ? FString::Printf(TEXT("Gemini image request failed with HTTP %d."), HttpResponse->GetResponseCode())
-                    : ErrorMessage);
-                return;
-            }
-
-            HandleGeminiImageGenerationResponse(ResponseBody);
-        });
-
-        Request->ProcessRequest();
+        (*SubmitSingleGeminiRequest)(0, 1);
         return;
     }
 
     if (Node->Operation == EAIMediaImageGenerationOperation::TextToImage)
     {
-        TSharedPtr<FJsonObject> Body = MakeShared<FJsonObject>();
-        Body->SetStringField(TEXT("model"), Model);
-        Body->SetStringField(TEXT("prompt"), ResolvedPrompt);
-        Body->SetStringField(TEXT("size"), ImageSize);
-        Body->SetStringField(TEXT("output_format"), TEXT("png"));
-
-        FString BodyString;
-        const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&BodyString);
-        FJsonSerializer::Serialize(Body.ToSharedRef(), Writer);
-
         const FString RequestUrl = FString::Printf(TEXT("%s/v1/images/generations"), *BaseUrl);
-        TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = FHttpModule::Get().CreateRequest();
-        Request->SetURL(RequestUrl);
-        Request->SetVerb(TEXT("POST"));
-        Request->SetHeader(TEXT("Authorization"), FString::Printf(TEXT("Bearer %s"), *ApiKey));
-        Request->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
-        Request->SetTimeout(RequestTimeoutSeconds);
-        Request->SetActivityTimeout(RequestTimeoutSeconds);
-        Request->SetContentAsString(BodyString);
-
         Execution.MaxAttempts = 2;
-        Execution.HttpRequest = Request;
         ActiveExecutions.Add(MoveTemp(Execution));
 
-        UpdateNodeProgress(JobId, EAIMediaNodeExecutionStatus::Running, 10.f, TEXT("Submitting"), TEXT("Submitting text to image request (attempt 1/2)"), FString(), OutputPath);
+        const int32 RequestedImageCount = FMath::Max(ImageCount, 1);
+        const TSharedRef<TFunction<void(int32, int32)>, ESPMode::ThreadSafe> SubmitSingleImageRequest =
+            MakeShared<TFunction<void(int32, int32)>, ESPMode::ThreadSafe>();
 
-        Request->OnProcessRequestComplete().BindLambda([this, JobId, RequestUrl, BodyString, HandleOpenAIImageGenerationResponse, RequestTimeoutSeconds](FHttpRequestPtr HttpRequest, FHttpResponsePtr HttpResponse, bool bConnectedSuccessfully)
+        *SubmitSingleImageRequest = [this, JobId, Model, ResolvedPrompt, ImageSize, ApiKey, RequestUrl, RequestTimeoutSeconds, RequestedImageCount, SaveGeneratedImages, SubmitSingleImageRequest](int32 ImageIndex, int32 AttemptNumber)
         {
-            FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
+            TSharedPtr<FJsonObject> Body = MakeShared<FJsonObject>();
+            Body->SetStringField(TEXT("model"), Model);
+            Body->SetStringField(TEXT("prompt"), ResolvedPrompt);
+            Body->SetStringField(TEXT("size"), ImageSize);
+            Body->SetStringField(TEXT("output_format"), TEXT("png"));
+            Body->SetNumberField(TEXT("n"), 1);
+
+            FString BodyString;
+            const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&BodyString);
+            FJsonSerializer::Serialize(Body.ToSharedRef(), Writer);
+
+            TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = FHttpModule::Get().CreateRequest();
+            Request->SetURL(RequestUrl);
+            Request->SetVerb(TEXT("POST"));
+            Request->SetHeader(TEXT("Authorization"), FString::Printf(TEXT("Bearer %s"), *ApiKey));
+            Request->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
+            Request->SetTimeout(RequestTimeoutSeconds);
+            Request->SetActivityTimeout(RequestTimeoutSeconds);
+            Request->SetContentAsString(BodyString);
+
+            if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
             {
                 return Candidate.JobId == JobId;
-            });
-
-            if (ActiveExecution)
+            }))
             {
-                ActiveExecution->HttpRequest.Reset();
+                ActiveExecution->HttpRequest = Request;
+                ActiveExecution->CurrentAttempt = AttemptNumber;
+                ActiveExecution->MaxAttempts = 2;
+                ActiveExecution->AttemptStartedSeconds = FPlatformTime::Seconds();
             }
 
-            const bool bCanRetry = ActiveExecution
-                && ActiveExecution->CurrentAttempt < ActiveExecution->MaxAttempts
-                && (!bConnectedSuccessfully || !HttpResponse.IsValid());
+            const float ProgressBase = RequestedImageCount > 0
+                ? (static_cast<float>(ImageIndex) / static_cast<float>(RequestedImageCount)) * 80.f
+                : 0.f;
+            UpdateNodeProgress(
+                JobId,
+                EAIMediaNodeExecutionStatus::Running,
+                FMath::Clamp(10.f + ProgressBase, 10.f, 89.f),
+                AttemptNumber > 1 ? TEXT("Retrying") : TEXT("Submitting"),
+                AttemptNumber > 1
+                    ? FString::Printf(TEXT("Retrying image %d/%d (attempt %d/2)"), ImageIndex + 1, RequestedImageCount, AttemptNumber)
+                    : FString::Printf(TEXT("Submitting image %d/%d"), ImageIndex + 1, RequestedImageCount),
+                FString(),
+                FString());
 
-            if (bCanRetry)
+            Request->OnProcessRequestComplete().BindLambda([this, JobId, RequestUrl, BodyString, RequestTimeoutSeconds, RequestedImageCount, ImageIndex, AttemptNumber, SaveGeneratedImages, SubmitSingleImageRequest](FHttpRequestPtr HttpRequest, FHttpResponsePtr HttpResponse, bool bConnectedSuccessfully)
             {
-                ActiveExecution->CurrentAttempt++;
-                ActiveExecution->AttemptStartedSeconds = FPlatformTime::Seconds();
-                ActiveExecution->AttemptStartProgressPercent = FMath::Max(ActiveExecution->AttemptStartProgressPercent, 45.f);
-
-                TSharedRef<IHttpRequest, ESPMode::ThreadSafe> RetryRequest = FHttpModule::Get().CreateRequest();
-                RetryRequest->SetURL(RequestUrl);
-                RetryRequest->SetVerb(TEXT("POST"));
-                RetryRequest->SetHeader(TEXT("Authorization"), HttpRequest->GetHeader(TEXT("Authorization")));
-                RetryRequest->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
-                RetryRequest->SetTimeout(RequestTimeoutSeconds);
-                RetryRequest->SetActivityTimeout(RequestTimeoutSeconds);
-                RetryRequest->SetContentAsString(BodyString);
-
-                ActiveExecution->HttpRequest = RetryRequest;
-
-                UpdateNodeProgress(
-                    JobId,
-                    EAIMediaNodeExecutionStatus::Running,
-                    ActiveExecution->AttemptStartProgressPercent,
-                    TEXT("Retrying"),
-                    FString::Printf(TEXT("Retrying text to image request (attempt %d/%d)"), ActiveExecution->CurrentAttempt, ActiveExecution->MaxAttempts),
-                    FString(),
-                    ActiveExecution->OutputPath);
-
-                RetryRequest->OnProcessRequestComplete().BindLambda([this, JobId, RequestUrl, BodyString, HandleOpenAIImageGenerationResponse, RequestTimeoutSeconds](FHttpRequestPtr RetryHttpRequest, FHttpResponsePtr RetryHttpResponse, bool bRetryConnectedSuccessfully)
+                if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
                 {
-                    if (FAIMediaActiveExecution* RetryActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
+                    return Candidate.JobId == JobId;
+                }))
+                {
+                    ActiveExecution->HttpRequest.Reset();
+                }
+
+                const bool bCanRetry = AttemptNumber < 2 && (!bConnectedSuccessfully || !HttpResponse.IsValid());
+                if (bCanRetry)
+                {
+                    (*SubmitSingleImageRequest)(ImageIndex, AttemptNumber + 1);
+                    return;
+                }
+
+                if (!bConnectedSuccessfully || !HttpResponse.IsValid())
+                {
+                    FailNodeExecution(JobId, FString::Printf(TEXT("Failed to reach Image Generation API. The request may have timed out after %.0f seconds. Url=%s"), RequestTimeoutSeconds, *RequestUrl));
+                    return;
+                }
+
+                const FString ResponseBody = HttpResponse->GetContentAsString();
+                if (HttpResponse->GetResponseCode() >= 400)
+                {
+                    const FString ErrorMessage = ExtractImageGenerationErrorMessage(ResponseBody);
+                    UE_LOG(LogTemp, Warning, TEXT("[AIMedia][ImageGeneration] TextToImage failed Url=%s Body=%s Response=%s"),
+                        *RequestUrl,
+                        *LimitForDiagnostics(BodyString),
+                        *LimitForDiagnostics(ResponseBody));
+                    FailNodeExecution(JobId, ErrorMessage.IsEmpty()
+                        ? FString::Printf(TEXT("Image Generation request failed with HTTP %d."), HttpResponse->GetResponseCode())
+                        : ErrorMessage);
+                    return;
+                }
+
+                const TSharedPtr<FJsonObject> ResponseJson = ParseJsonObject(ResponseBody);
+                if (!ResponseJson.IsValid() || !ResponseJson->HasTypedField<EJson::Array>(TEXT("data")))
+                {
+                    const FString ErrorMessage = ExtractImageGenerationErrorMessage(ResponseBody);
+                    FailNodeExecution(JobId, ErrorMessage.IsEmpty()
+                        ? FString::Printf(TEXT("Image Generation response was invalid: %s"), *LimitForDiagnostics(ResponseBody))
+                        : ErrorMessage);
+                    return;
+                }
+
+                const TArray<TSharedPtr<FJsonValue>>& DataArray = ResponseJson->GetArrayField(TEXT("data"));
+                if (DataArray.IsEmpty())
+                {
+                    FailNodeExecution(JobId, TEXT("Image Generation response returned no images."));
+                    return;
+                }
+
+                FString RevisedPrompt;
+                TArray<TArray<uint8>> DecodedImages;
+                TArray<FString> RemoteImageUrls;
+                const TSharedPtr<FJsonObject> ImageObject = DataArray[0].IsValid() ? DataArray[0]->AsObject() : nullptr;
+                if (ImageObject.IsValid())
+                {
+                    if (ImageObject->HasField(TEXT("revised_prompt")))
+                    {
+                        RevisedPrompt = ImageObject->GetStringField(TEXT("revised_prompt"));
+                    }
+
+                    FString Base64Image;
+                    if (ImageObject->TryGetStringField(TEXT("b64_json"), Base64Image) && !Base64Image.IsEmpty())
+                    {
+                        TArray<uint8> DecodedBytes;
+                        if (!FBase64::Decode(Base64Image, DecodedBytes))
+                        {
+                            FailNodeExecution(JobId, TEXT("Image Generation returned invalid base64 image data."));
+                            return;
+                        }
+
+                        DecodedImages.Add(MoveTemp(DecodedBytes));
+                    }
+                    else
+                    {
+                        FString RemoteImageUrl;
+                        if (ImageObject->TryGetStringField(TEXT("url"), RemoteImageUrl) && !RemoteImageUrl.IsEmpty())
+                        {
+                            RemoteImageUrls.Add(RemoteImageUrl);
+                        }
+                    }
+                }
+
+                const auto ContinueAfterOneImage = [this, JobId, RequestedImageCount, ImageIndex, RevisedPrompt, SaveGeneratedImages, SubmitSingleImageRequest](const TArray<TArray<uint8>>& NewImages)
+                {
+                    if (!SaveGeneratedImages(NewImages, RevisedPrompt, ImageIndex + 1 >= RequestedImageCount))
+                    {
+                        return;
+                    }
+
+                    if (ImageIndex + 1 < RequestedImageCount)
+                    {
+                        (*SubmitSingleImageRequest)(ImageIndex + 1, 1);
+                    }
+                };
+
+                if (!DecodedImages.IsEmpty() && RemoteImageUrls.IsEmpty())
+                {
+                    ContinueAfterOneImage(DecodedImages);
+                    return;
+                }
+
+                if (!RemoteImageUrls.IsEmpty())
+                {
+                    TSharedRef<IHttpRequest, ESPMode::ThreadSafe> DownloadRequest = FHttpModule::Get().CreateRequest();
+                    DownloadRequest->SetURL(RemoteImageUrls[0]);
+                    DownloadRequest->SetVerb(TEXT("GET"));
+
+                    if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
                     {
                         return Candidate.JobId == JobId;
                     }))
                     {
-                        RetryActiveExecution->HttpRequest.Reset();
+                        ActiveExecution->HttpRequest = DownloadRequest;
                     }
 
-                    if (!bRetryConnectedSuccessfully || !RetryHttpResponse.IsValid())
+                    UpdateNodeProgress(
+                        JobId,
+                        EAIMediaNodeExecutionStatus::Running,
+                        FMath::Clamp(80.f + (10.f * static_cast<float>(ImageIndex) / static_cast<float>(FMath::Max(RequestedImageCount, 1))), 80.f, 95.f),
+                        TEXT("Downloading"),
+                        FString::Printf(TEXT("Downloading generated image %d/%d"), ImageIndex + 1, RequestedImageCount),
+                        FString(),
+                        FString());
+
+                    DownloadRequest->OnProcessRequestComplete().BindLambda([this, JobId, ContinueAfterOneImage](FHttpRequestPtr RequestPtr, FHttpResponsePtr ResponsePtr, bool bConnectedSuccessfully) mutable
                     {
-                        FailNodeExecution(JobId, FString::Printf(TEXT("Failed to reach Image Generation API after %d attempts. The request may have timed out after %.0f seconds. Url=%s"), 2, RequestTimeoutSeconds, *RequestUrl));
-                        return;
-                    }
+                        if (FAIMediaActiveExecution* ActiveExecution = ActiveExecutions.FindByPredicate([&JobId](const FAIMediaActiveExecution& Candidate)
+                        {
+                            return Candidate.JobId == JobId;
+                        }))
+                        {
+                            ActiveExecution->HttpRequest.Reset();
+                        }
 
-                    const FString RetryResponseBody = RetryHttpResponse->GetContentAsString();
-                    if (RetryHttpResponse->GetResponseCode() >= 400)
-                    {
-                        const FString RetryErrorMessage = ExtractImageGenerationErrorMessage(RetryResponseBody);
-                        UE_LOG(LogTemp, Warning, TEXT("[AIMedia][ImageGeneration] TextToImage retry failed Url=%s Body=%s Response=%s"),
-                            *RequestUrl,
-                            *LimitForDiagnostics(BodyString),
-                            *LimitForDiagnostics(RetryResponseBody));
-                        FailNodeExecution(JobId, RetryErrorMessage.IsEmpty()
-                            ? FString::Printf(TEXT("Image Generation request failed with HTTP %d."), RetryHttpResponse->GetResponseCode())
-                            : RetryErrorMessage);
-                        return;
-                    }
+                        if (!bConnectedSuccessfully || !ResponsePtr.IsValid())
+                        {
+                            FailNodeExecution(JobId, TEXT("Failed to download generated image."));
+                            return;
+                        }
 
-                    HandleOpenAIImageGenerationResponse(RetryResponseBody);
-                });
+                        if (ResponsePtr->GetResponseCode() >= 400)
+                        {
+                            FailNodeExecution(JobId, FString::Printf(TEXT("Generated image download failed with HTTP %d."), ResponsePtr->GetResponseCode()));
+                            return;
+                        }
 
-                RetryRequest->ProcessRequest();
-                return;
-            }
+                        ContinueAfterOneImage({ ResponsePtr->GetContent() });
+                    });
 
-            if (!bConnectedSuccessfully || !HttpResponse.IsValid())
-            {
-                FailNodeExecution(JobId, FString::Printf(TEXT("Failed to reach Image Generation API. The request may have timed out after %.0f seconds. Url=%s"), RequestTimeoutSeconds, *RequestUrl));
-                return;
-            }
+                    DownloadRequest->ProcessRequest();
+                    return;
+                }
 
-            const FString ResponseBody = HttpResponse->GetContentAsString();
-            if (HttpResponse->GetResponseCode() >= 400)
-            {
-                const FString ErrorMessage = ExtractImageGenerationErrorMessage(ResponseBody);
-                UE_LOG(LogTemp, Warning, TEXT("[AIMedia][ImageGeneration] TextToImage failed Url=%s Body=%s Response=%s"),
-                    *RequestUrl,
-                    *LimitForDiagnostics(BodyString),
-                    *LimitForDiagnostics(ResponseBody));
-                FailNodeExecution(JobId, ErrorMessage.IsEmpty()
-                    ? FString::Printf(TEXT("Image Generation request failed with HTTP %d."), HttpResponse->GetResponseCode())
-                    : ErrorMessage);
-                return;
-            }
+                FailNodeExecution(JobId, TEXT("Image Generation response did not include b64_json or url."));
+            });
 
-            HandleOpenAIImageGenerationResponse(ResponseBody);
-        });
+            Request->ProcessRequest();
+        };
 
-        Request->ProcessRequest();
+        (*SubmitSingleImageRequest)(0, 1);
         return;
     }
 
@@ -4780,6 +5246,7 @@ void UAIMediaEditorSubsystem::BeginImageGenerationJob(const FGuid& RunId, const 
     AppendMultipartTextPart(BodyBytes, Boundary, TEXT("prompt"), ResolvedPrompt);
     AppendMultipartTextPart(BodyBytes, Boundary, TEXT("size"), ImageSize);
     AppendMultipartTextPart(BodyBytes, Boundary, TEXT("output_format"), TEXT("png"));
+    AppendMultipartTextPart(BodyBytes, Boundary, TEXT("n"), LexToString(ImageCount));
     for (const FString& ReferencePath : ReferenceImagePaths)
     {
         if (!AppendMultipartFilePart(BodyBytes, Boundary, TEXT("image[]"), ReferencePath))

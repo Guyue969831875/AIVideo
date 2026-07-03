@@ -27,6 +27,7 @@ struct FAIMediaPreviewVideoSession
         bPendingPlayAfterSeek = false;
         bVideoPlaybackRequested = false;
         bVideoPosterFramePrepared = false;
+        bSelectionFrameOpenRequested = false;
         PendingPosterRefreshAttempts = 0;
         NextPosterRefreshAttemptSeconds = 0.0;
     }
@@ -77,6 +78,7 @@ struct FAIMediaPreviewVideoSession
     bool bPendingPlayAfterSeek = false;
     bool bVideoPlaybackRequested = false;
     bool bVideoPosterFramePrepared = false;
+    bool bSelectionFrameOpenRequested = false;
     int32 PendingPosterRefreshAttempts = 0;
     double NextPosterRefreshAttemptSeconds = 0.0;
 };
@@ -95,12 +97,14 @@ public:
         , _ShowExpandButton(true)
         , _ShowPlaybackControls(false)
         , _AutoPlay(false)
+        , _FrameSelectionOnly(false)
     {}
         SLATE_ARGUMENT(float, PreviewHeight)
         SLATE_ARGUMENT(bool, ShowCaption)
         SLATE_ARGUMENT(bool, ShowExpandButton)
         SLATE_ARGUMENT(bool, ShowPlaybackControls)
         SLATE_ARGUMENT(bool, AutoPlay)
+        SLATE_ARGUMENT(bool, FrameSelectionOnly)
         SLATE_ATTRIBUTE(EAIMediaPreviewMediaKind, PreviewKind)
         SLATE_ATTRIBUTE(FString, PreviewFilePath)
         SLATE_ATTRIBUTE(FString, PreviewPosterFilePath)
@@ -156,6 +160,8 @@ private:
     FReply HandleToggleLoopModeClicked() const;
     FReply HandleExpandClicked() const;
     FReply HandleCloseWindowClicked() const;
+    FReply HandlePreviousFrameClicked() const;
+    FReply HandleNextFrameClicked() const;
     void HandleSequenceSliderChanged(float NewValue) const;
     void HandleSequenceSliderCaptureBegin() const;
     void HandleSequenceSliderCaptureEnd() const;
@@ -169,7 +175,9 @@ private:
     EVisibility GetPlayButtonVisibility() const;
     EVisibility GetPauseButtonVisibility() const;
     EVisibility GetPlaybackControlsVisibility() const;
+    EVisibility GetTransportButtonsVisibility() const;
     EVisibility GetExpandButtonVisibility() const;
+    EVisibility GetSequenceStepControlsVisibility() const;
     FText GetPlaceholderText() const;
     FText GetCaptionText() const;
     FText GetPlayButtonText() const;
@@ -184,11 +192,14 @@ private:
     EVisibility GetSequenceSliderVisibility() const;
     float GetPlaybackSliderValue() const;
     int32 GetCurrentVideoFrameIndex() const;
+    int32 GetResolvedVideoTotalFrames() const;
     void BroadcastVideoFrameIndex(bool bCommitted) const;
     double GetResolvedVideoFrameRate() const;
     double GetResolvedVideoDurationSeconds() const;
+    bool CanScrubFrames() const;
     bool CanPlay() const;
     bool IsPlaying() const;
+    bool CanStepSequence() const;
 
     void StartPlayback() const;
     void StopPlayback() const;
@@ -214,6 +225,7 @@ private:
     bool bShowExpandButton = true;
     bool bShowPlaybackControls = false;
     bool bAutoPlay = false;
+    bool bFrameSelectionOnly = false;
     bool bExpandedMode = false;
 
     mutable TStrongObjectPtr<UTexture2D> StaticPreviewTexture;

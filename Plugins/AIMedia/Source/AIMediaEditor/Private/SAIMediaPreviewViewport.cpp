@@ -1,6 +1,7 @@
 #include "SAIMediaPreviewViewport.h"
 
 #include "AIMediaEditorSubsystem.h"
+#include "Brushes/SlateRoundedBoxBrush.h"
 #include "Editor.h"
 #include "Engine/Texture2D.h"
 #include "FileMediaSource.h"
@@ -9,6 +10,7 @@
 #include "MediaPlayer.h"
 #include "MediaTexture.h"
 #include "Misc/Paths.h"
+#include "Styling/CoreStyle.h"
 #include "Styling/AppStyle.h"
 #include "Styling/StyleDefaults.h"
 #include "Widgets/Images/SImage.h"
@@ -84,6 +86,39 @@ namespace
         const FTimespan Resume = Duration - Safety;
         return Resume > FTimespan::Zero() ? Resume : FTimespan::Zero();
     }
+
+    bool IsSelectableImageSet(const EAIMediaPreviewMediaKind PreviewKind, const TArray<FString>& SequenceFiles)
+    {
+        return (PreviewKind == EAIMediaPreviewMediaKind::FrameSequence
+            || PreviewKind == EAIMediaPreviewMediaKind::Image)
+            && SequenceFiles.Num() > 1;
+    }
+
+    bool IsImageGallery(const EAIMediaPreviewMediaKind PreviewKind, const TArray<FString>& SequenceFiles)
+    {
+        return PreviewKind == EAIMediaPreviewMediaKind::Image && SequenceFiles.Num() > 1;
+    }
+
+    const FButtonStyle* GetNavigationButtonStyle()
+    {
+        static const FSlateRoundedBoxBrush NormalBrush(
+            FLinearColor(0.f, 0.f, 0.f, 0.42f),
+            8.0f);
+        static const FSlateRoundedBoxBrush HoveredBrush(
+            FLinearColor(0.08f, 0.08f, 0.08f, 0.62f),
+            8.0f);
+        static const FSlateRoundedBoxBrush PressedBrush(
+            FLinearColor(0.18f, 0.18f, 0.18f, 0.78f),
+            8.0f);
+        static const FButtonStyle Style = FButtonStyle()
+            .SetNormal(NormalBrush)
+            .SetHovered(HoveredBrush)
+            .SetPressed(PressedBrush)
+            .SetDisabled(NormalBrush)
+            .SetNormalPadding(FMargin(0.f))
+            .SetPressedPadding(FMargin(1.f, 1.f, 0.f, 0.f));
+        return &Style;
+    }
 }
 
 void SAIMediaPreviewViewport::Construct(const FArguments& InArgs)
@@ -105,6 +140,7 @@ void SAIMediaPreviewViewport::Construct(const FArguments& InArgs)
     bShowExpandButton = InArgs._ShowExpandButton;
     bShowPlaybackControls = InArgs._ShowPlaybackControls;
     bAutoPlay = InArgs._AutoPlay;
+    bFrameSelectionOnly = InArgs._FrameSelectionOnly;
     CurrentSequenceFrameIndex = 0;
     CurrentVideoFrameIndex = FMath::Max(0, PreviewFrameIndexAttr.Get());
     CachedPreviewUpdatedAt = FDateTime::MinValue();
@@ -158,6 +194,66 @@ void SAIMediaPreviewViewport::Construct(const FArguments& InArgs)
                         .AutoWrapText(true)
                     ]
                     + SOverlay::Slot()
+                    .HAlign(HAlign_Left)
+                    .VAlign(VAlign_Center)
+                    .Padding(6.f, 0.f)
+                    [
+                        SNew(SBox)
+                        .WidthOverride(44.f)
+                        .HeightOverride(44.f)
+                        [
+                            SNew(SButton)
+                            .Visibility(this, &SAIMediaPreviewViewport::GetSequenceStepControlsVisibility)
+                            .ButtonStyle(GetNavigationButtonStyle())
+                            .ContentPadding(FMargin(0.f))
+                            .OnClicked(this, &SAIMediaPreviewViewport::HandlePreviousFrameClicked)
+                            [
+                                SNew(SBox)
+                                .WidthOverride(44.f)
+                                .HeightOverride(44.f)
+                                .HAlign(HAlign_Center)
+                                .VAlign(VAlign_Center)
+                                [
+                                    SNew(STextBlock)
+                                    .Text(FText::FromString(TEXT("❮")))
+                                    .Justification(ETextJustify::Center)
+                                    .ColorAndOpacity(FLinearColor(1.f, 1.f, 1.f, 0.96f))
+                                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 22))
+                                ]
+                            ]
+                        ]
+                    ]
+                    + SOverlay::Slot()
+                    .HAlign(HAlign_Right)
+                    .VAlign(VAlign_Center)
+                    .Padding(6.f, 0.f)
+                    [
+                        SNew(SBox)
+                        .WidthOverride(44.f)
+                        .HeightOverride(44.f)
+                        [
+                            SNew(SButton)
+                            .Visibility(this, &SAIMediaPreviewViewport::GetSequenceStepControlsVisibility)
+                            .ButtonStyle(GetNavigationButtonStyle())
+                            .ContentPadding(FMargin(0.f))
+                            .OnClicked(this, &SAIMediaPreviewViewport::HandleNextFrameClicked)
+                            [
+                                SNew(SBox)
+                                .WidthOverride(44.f)
+                                .HeightOverride(44.f)
+                                .HAlign(HAlign_Center)
+                                .VAlign(VAlign_Center)
+                                [
+                                    SNew(STextBlock)
+                                    .Text(FText::FromString(TEXT("❯")))
+                                    .Justification(ETextJustify::Center)
+                                    .ColorAndOpacity(FLinearColor(1.f, 1.f, 1.f, 0.96f))
+                                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 22))
+                                ]
+                            ]
+                        ]
+                    ]
+                    + SOverlay::Slot()
                     .HAlign(HAlign_Center)
                     .VAlign(VAlign_Center)
                     [
@@ -193,6 +289,7 @@ void SAIMediaPreviewViewport::Construct(const FArguments& InArgs)
                 .VAlign(VAlign_Center)
                 [
                     SNew(SButton)
+                    .Visibility(this, &SAIMediaPreviewViewport::GetTransportButtonsVisibility)
                     .ButtonStyle(FAppStyle::Get(), "SimpleButton")
                     .ContentPadding(FMargin(8.f, 4.f))
                     .OnClicked(this, &SAIMediaPreviewViewport::HandleTogglePlaybackClicked)
@@ -207,6 +304,7 @@ void SAIMediaPreviewViewport::Construct(const FArguments& InArgs)
                 .VAlign(VAlign_Center)
                 [
                     SNew(SButton)
+                    .Visibility(this, &SAIMediaPreviewViewport::GetTransportButtonsVisibility)
                     .ButtonStyle(FAppStyle::Get(), "SimpleButton")
                     .ContentPadding(FMargin(8.f, 4.f))
                     .OnClicked(this, &SAIMediaPreviewViewport::HandleToggleLoopModeClicked)
@@ -349,6 +447,11 @@ FReply SAIMediaPreviewViewport::OnMouseButtonDown(const FGeometry& MyGeometry, c
         return SCompoundWidget::OnMouseButtonDown(MyGeometry, MouseEvent);
     }
 
+    if (bFrameSelectionOnly)
+    {
+        return SCompoundWidget::OnMouseButtonDown(MyGeometry, MouseEvent);
+    }
+
     if (!CanPlay())
     {
         return SCompoundWidget::OnMouseButtonDown(MyGeometry, MouseEvent);
@@ -454,7 +557,12 @@ void SAIMediaPreviewViewport::OnMouseEnter(const FGeometry& MyGeometry, const FP
 {
     SCompoundWidget::OnMouseEnter(MyGeometry, MouseEvent);
 
-    if (!bExpandedMode && CanPlay())
+    if (bFrameSelectionOnly)
+    {
+        return;
+    }
+
+    if (!bExpandedMode && CanPlay() && !IsPlaying())
     {
         StartPlayback();
     }
@@ -464,7 +572,12 @@ void SAIMediaPreviewViewport::OnMouseLeave(const FPointerEvent& MouseEvent)
 {
     SCompoundWidget::OnMouseLeave(MouseEvent);
 
-    if (!bExpandedMode && CanPlay())
+    if (bFrameSelectionOnly)
+    {
+        return;
+    }
+
+    if (!bExpandedMode && IsPlaying())
     {
         StopPlayback();
     }
@@ -477,6 +590,13 @@ void SAIMediaPreviewViewport::TickSequencePlayback(double CurrentTime)
         EnsureVideoPlaybackObject();
         if (!VideoSession.IsValid() || !VideoSession->MediaPlayer.IsValid())
         {
+            return;
+        }
+
+        if (bFrameSelectionOnly)
+        {
+            SyncVideoPreviewBrush();
+            Invalidate(EInvalidateWidgetReason::Paint);
             return;
         }
 
@@ -583,7 +703,8 @@ void SAIMediaPreviewViewport::RefreshStaticPreviewTexture() const
         PreviewBrush.ImageSize = FVector2D::ZeroVector;
     }
 
-    if (PreviewKind == EAIMediaPreviewMediaKind::FrameSequence)
+    if (PreviewKind == EAIMediaPreviewMediaKind::FrameSequence
+        || (PreviewKind == EAIMediaPreviewMediaKind::Image && PreviewSequenceFilesAttr.Get().Num() > 1))
     {
         SyncCurrentFrameIndexFromAttribute();
         EnsureSequenceFrameLoaded();
@@ -722,7 +843,8 @@ void SAIMediaPreviewViewport::EnsureSequenceFrameLoaded() const
 
 void SAIMediaPreviewViewport::SyncCurrentFrameIndexFromAttribute() const
 {
-    if (bIsSequencePlaying || bIsScrubbingSequence || PreviewKindAttr.Get() != EAIMediaPreviewMediaKind::FrameSequence)
+    const bool bUsesSelectableImageSet = IsSelectableImageSet(PreviewKindAttr.Get(), PreviewSequenceFilesAttr.Get());
+    if (bIsSequencePlaying || bIsScrubbingSequence || !bUsesSelectableImageSet)
     {
         return;
     }
@@ -801,12 +923,43 @@ void SAIMediaPreviewViewport::EnsureVideoPlaybackObject() const
         VideoSession->FileMediaSource->SetFilePath(VideoPath);
         VideoSession->CachedVideoSourcePath = VideoPath;
         VideoSession->bVideoPosterFramePrepared = false;
+        VideoSession->bSelectionFrameOpenRequested = false;
         if (VideoSession->MediaPlayer.IsValid())
         {
             VideoSession->bPendingPlayOnMediaOpen = false;
             VideoSession->bPendingPlayAfterSeek = false;
             VideoSession->bVideoPlaybackRequested = false;
             VideoSession->MediaPlayer->Close();
+        }
+    }
+
+    if (bFrameSelectionOnly && VideoSession->MediaPlayer.IsValid() && VideoSession->FileMediaSource.IsValid())
+    {
+        const int32 TotalFrames = GetResolvedVideoTotalFrames();
+        const int32 TargetFrameIndex = FMath::Clamp(PreviewFrameIndexAttr.Get(), 0, FMath::Max(0, TotalFrames - 1));
+        CurrentVideoFrameIndex = TargetFrameIndex;
+
+        if (!VideoSession->MediaPlayer->IsReady())
+        {
+            if (!VideoSession->bSelectionFrameOpenRequested)
+            {
+                VideoSession->bSelectionFrameOpenRequested = true;
+                VideoSession->MediaPlayer->OpenSource(VideoSession->FileMediaSource.Get());
+            }
+        }
+        else
+        {
+            VideoSession->bSelectionFrameOpenRequested = false;
+            const double FrameRate = GetResolvedVideoFrameRate();
+            const double TargetSeconds = FrameRate > 0.0
+                ? static_cast<double>(TargetFrameIndex) / FrameRate
+                : 0.0;
+            VideoSession->MediaPlayer->Seek(FTimespan::FromSeconds(FMath::Max(0.0, TargetSeconds)));
+            VideoSession->MediaPlayer->Pause();
+            VideoSession->bVideoPlaybackRequested = false;
+            VideoSession->bPendingPlayOnMediaOpen = false;
+            VideoSession->bPendingPlayAfterSeek = false;
+            VideoSession->bVideoPosterFramePrepared = true;
         }
     }
 
@@ -896,6 +1049,7 @@ void SAIMediaPreviewViewport::OpenExpandedPreviewWindow() const
         .ShowExpandButton(false)
         .ShowPlaybackControls(true)
         .AutoPlay(false)
+        .FrameSelectionOnly(bFrameSelectionOnly)
         .PreviewKind(PreviewKindAttr)
         .PreviewFilePath(PreviewFilePathAttr)
         .PreviewPosterFilePath(PreviewPosterFilePathAttr)
@@ -1077,7 +1231,7 @@ void SAIMediaPreviewViewport::HandleNodeRefreshRequested(const FAIMediaNodeRefre
 
     const bool bMatchesVideo = !PreviewFilePathAttr.Get().IsEmpty() && !Notification.PreviewFilePath.IsEmpty() && FPaths::IsSamePath(PreviewFilePathAttr.Get(), Notification.PreviewFilePath);
     const bool bMatchesOutput = !OutputPathAttr.Get().IsEmpty() && !Notification.OutputPath.IsEmpty() && FPaths::IsSamePath(OutputPathAttr.Get(), Notification.OutputPath);
-    const bool bMatchesSequence = PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::FrameSequence
+    const bool bMatchesSequence = IsSelectableImageSet(PreviewKindAttr.Get(), PreviewSequenceFilesAttr.Get())
         && !PreviewSequenceFilesAttr.Get().IsEmpty()
         && !Notification.PreviewSequenceFiles.IsEmpty()
         && PreviewSequenceFilesAttr.Get()[0] == Notification.PreviewSequenceFiles[0];
@@ -1160,6 +1314,48 @@ FReply SAIMediaPreviewViewport::HandleCloseWindowClicked() const
     return FReply::Handled();
 }
 
+FReply SAIMediaPreviewViewport::HandlePreviousFrameClicked() const
+{
+    if (!CanStepSequence())
+    {
+        return FReply::Unhandled();
+    }
+
+    StopPlayback();
+    const TArray<FString> SequenceFiles = PreviewSequenceFilesAttr.Get();
+    const int32 FrameCount = SequenceFiles.Num();
+    const int32 NewIndex = FrameCount > 0
+        ? (CurrentSequenceFrameIndex - 1 + FrameCount) % FrameCount
+        : 0;
+    SetCurrentSequenceFrameIndex(NewIndex, true);
+    if (OnPreviewFrameIndexCommitted.IsBound())
+    {
+        OnPreviewFrameIndexCommitted.Execute(CurrentSequenceFrameIndex);
+    }
+    return FReply::Handled();
+}
+
+FReply SAIMediaPreviewViewport::HandleNextFrameClicked() const
+{
+    if (!CanStepSequence())
+    {
+        return FReply::Unhandled();
+    }
+
+    StopPlayback();
+    const TArray<FString> SequenceFiles = PreviewSequenceFilesAttr.Get();
+    const int32 FrameCount = SequenceFiles.Num();
+    const int32 NewIndex = FrameCount > 0
+        ? (CurrentSequenceFrameIndex + 1) % FrameCount
+        : 0;
+    SetCurrentSequenceFrameIndex(NewIndex, true);
+    if (OnPreviewFrameIndexCommitted.IsBound())
+    {
+        OnPreviewFrameIndexCommitted.Execute(CurrentSequenceFrameIndex);
+    }
+    return FReply::Handled();
+}
+
 void SAIMediaPreviewViewport::HandleSequenceSliderChanged(float NewValue) const
 {
     const TArray<FString> SequenceFiles = PreviewSequenceFilesAttr.Get();
@@ -1190,6 +1386,12 @@ void SAIMediaPreviewViewport::HandleSequenceSliderCaptureEnd() const
 
 void SAIMediaPreviewViewport::HandlePlaybackSliderChanged(float NewValue) const
 {
+    if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::Image && PreviewSequenceFilesAttr.Get().Num() > 1)
+    {
+        HandleSequenceSliderChanged(NewValue);
+        return;
+    }
+
     switch (PreviewKindAttr.Get())
     {
     case EAIMediaPreviewMediaKind::FrameSequence:
@@ -1197,7 +1399,23 @@ void SAIMediaPreviewViewport::HandlePlaybackSliderChanged(float NewValue) const
         break;
     case EAIMediaPreviewMediaKind::Video:
         EnsureVideoPlaybackObject();
-        if (VideoSession.IsValid() && VideoSession->MediaPlayer.IsValid() && VideoSession->MediaPlayer->IsReady())
+        if (bFrameSelectionOnly)
+        {
+            const int32 TotalFrames = GetResolvedVideoTotalFrames();
+            if (TotalFrames > 0)
+            {
+                const int32 FrameIndex = FMath::Clamp(
+                    FMath::RoundToInt(FMath::Clamp(static_cast<double>(NewValue), 0.0, 1.0) * static_cast<double>(FMath::Max(0, TotalFrames - 1))),
+                    0,
+                    FMath::Max(0, TotalFrames - 1));
+                CurrentVideoFrameIndex = FrameIndex;
+                if (OnPreviewFrameIndexChanged.IsBound())
+                {
+                    OnPreviewFrameIndexChanged.Execute(FrameIndex);
+                }
+            }
+        }
+        else if (VideoSession.IsValid() && VideoSession->MediaPlayer.IsValid() && VideoSession->MediaPlayer->IsReady())
         {
             const FTimespan Duration = VideoSession->MediaPlayer->GetDuration();
             if (Duration > FTimespan::Zero())
@@ -1229,7 +1447,8 @@ void SAIMediaPreviewViewport::HandlePlaybackSliderChanged(float NewValue) const
 void SAIMediaPreviewViewport::HandlePlaybackSliderCaptureBegin() const
 {
     bIsScrubbingPlayback = true;
-    if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::FrameSequence)
+    if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::FrameSequence
+        || (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::Image && PreviewSequenceFilesAttr.Get().Num() > 1))
     {
         HandleSequenceSliderCaptureBegin();
     }
@@ -1242,13 +1461,24 @@ void SAIMediaPreviewViewport::HandlePlaybackSliderCaptureBegin() const
 void SAIMediaPreviewViewport::HandlePlaybackSliderCaptureEnd() const
 {
     bIsScrubbingPlayback = false;
-    if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::FrameSequence)
+    if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::FrameSequence
+        || (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::Image && PreviewSequenceFilesAttr.Get().Num() > 1))
     {
         HandleSequenceSliderCaptureEnd();
     }
     else if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::Video)
     {
-        BroadcastVideoFrameIndex(true);
+        if (bFrameSelectionOnly)
+        {
+            if (OnPreviewFrameIndexCommitted.IsBound())
+            {
+                OnPreviewFrameIndexCommitted.Execute(GetCurrentVideoFrameIndex());
+            }
+        }
+        else
+        {
+            BroadcastVideoFrameIndex(true);
+        }
     }
 }
 
@@ -1300,12 +1530,24 @@ EVisibility SAIMediaPreviewViewport::GetPauseButtonVisibility() const
 
 EVisibility SAIMediaPreviewViewport::GetPlaybackControlsVisibility() const
 {
-    return ((bExpandedMode || bShowPlaybackControls) && CanPlay()) ? EVisibility::Visible : EVisibility::Collapsed;
+    return ((bExpandedMode || bShowPlaybackControls) && (CanPlay() || CanScrubFrames()))
+        ? EVisibility::Visible
+        : EVisibility::Collapsed;
+}
+
+EVisibility SAIMediaPreviewViewport::GetTransportButtonsVisibility() const
+{
+    return bFrameSelectionOnly ? EVisibility::Collapsed : EVisibility::Visible;
 }
 
 EVisibility SAIMediaPreviewViewport::GetExpandButtonVisibility() const
 {
     return bShowExpandButton ? EVisibility::Visible : EVisibility::Collapsed;
+}
+
+EVisibility SAIMediaPreviewViewport::GetSequenceStepControlsVisibility() const
+{
+    return CanStepSequence() ? EVisibility::Visible : EVisibility::Collapsed;
 }
 
 FText SAIMediaPreviewViewport::GetPlaceholderText() const
@@ -1327,12 +1569,17 @@ FText SAIMediaPreviewViewport::GetPlaceholderText() const
 FText SAIMediaPreviewViewport::GetCaptionText() const
 {
     const EAIMediaPreviewMediaKind PreviewKind = PreviewKindAttr.Get();
-    if (PreviewKind == EAIMediaPreviewMediaKind::FrameSequence)
+    if (IsSelectableImageSet(PreviewKind, PreviewSequenceFilesAttr.Get()))
     {
         const TArray<FString> SequenceFiles = PreviewSequenceFilesAttr.Get();
         if (!SequenceFiles.IsEmpty())
         {
-            return FText::FromString(FString::Printf(TEXT("%s (%d frames)"), *FPaths::GetCleanFilename(SequenceFiles[FMath::Clamp(CurrentSequenceFrameIndex, 0, SequenceFiles.Num() - 1)]), SequenceFiles.Num()));
+            const TCHAR* Label = PreviewKind == EAIMediaPreviewMediaKind::FrameSequence ? TEXT("frames") : TEXT("images");
+            return FText::FromString(FString::Printf(
+                TEXT("%s (%d %s)"),
+                *FPaths::GetCleanFilename(SequenceFiles[FMath::Clamp(CurrentSequenceFrameIndex, 0, SequenceFiles.Num() - 1)]),
+                SequenceFiles.Num(),
+                Label));
         }
     }
 
@@ -1367,14 +1614,47 @@ FText SAIMediaPreviewViewport::GetLoopModeText() const
 
 FText SAIMediaPreviewViewport::GetPlaybackStatusText() const
 {
+    if (bFrameSelectionOnly)
+    {
+        switch (PreviewKindAttr.Get())
+        {
+        case EAIMediaPreviewMediaKind::FrameSequence:
+        case EAIMediaPreviewMediaKind::Image:
+        {
+            const TArray<FString> SequenceFiles = PreviewSequenceFilesAttr.Get();
+            const int32 FrameCount = SequenceFiles.Num();
+            if (FrameCount > 0)
+            {
+                const int32 FrameIndex = FMath::Clamp(CurrentSequenceFrameIndex, 0, FrameCount - 1);
+                return FText::FromString(FString::Printf(TEXT("Frame %d / %d"), FrameIndex + 1, FrameCount));
+            }
+            break;
+        }
+        case EAIMediaPreviewMediaKind::Video:
+        {
+            const int32 TotalFrames = GetResolvedVideoTotalFrames();
+            const int32 FrameIndex = FMath::Clamp(FMath::Max(0, PreviewFrameIndexAttr.Get()), 0, FMath::Max(0, TotalFrames - 1));
+            return FText::FromString(FString::Printf(TEXT("Frame %d / %d"), TotalFrames > 0 ? FrameIndex + 1 : 0, TotalFrames));
+        }
+        default:
+            break;
+        }
+    }
+
     switch (PreviewKindAttr.Get())
     {
     case EAIMediaPreviewMediaKind::FrameSequence:
+    case EAIMediaPreviewMediaKind::Image:
     {
         const TArray<FString> SequenceFiles = PreviewSequenceFilesAttr.Get();
-        const int32 FrameCount = SequenceFiles.Num();
-        const int32 FrameIndex = FrameCount > 0 ? FMath::Clamp(CurrentSequenceFrameIndex, 0, FrameCount - 1) : 0;
-        return FText::FromString(FString::Printf(TEXT("Frame %d / %d"), FrameCount > 0 ? FrameIndex + 1 : 0, FrameCount));
+        if (IsSelectableImageSet(PreviewKindAttr.Get(), SequenceFiles))
+        {
+            const int32 FrameCount = SequenceFiles.Num();
+            const int32 FrameIndex = FrameCount > 0 ? FMath::Clamp(CurrentSequenceFrameIndex, 0, FrameCount - 1) : 0;
+            const TCHAR* Label = PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::FrameSequence ? TEXT("Frame") : TEXT("Image");
+            return FText::FromString(FString::Printf(TEXT("%s %d / %d"), Label, FrameCount > 0 ? FrameIndex + 1 : 0, FrameCount));
+        }
+        break;
     }
     case EAIMediaPreviewMediaKind::Video:
         EnsureVideoPlaybackObject();
@@ -1437,6 +1717,29 @@ EVisibility SAIMediaPreviewViewport::GetSequenceSliderVisibility() const
 
 float SAIMediaPreviewViewport::GetPlaybackSliderValue() const
 {
+    if (bFrameSelectionOnly)
+    {
+        switch (PreviewKindAttr.Get())
+        {
+        case EAIMediaPreviewMediaKind::FrameSequence:
+        case EAIMediaPreviewMediaKind::Image:
+            return GetSequenceSliderValue();
+        case EAIMediaPreviewMediaKind::Video:
+        {
+            const int32 TotalFrames = GetResolvedVideoTotalFrames();
+            if (TotalFrames <= 1)
+            {
+                return 0.f;
+            }
+
+            const int32 FrameIndex = FMath::Clamp(FMath::Max(0, PreviewFrameIndexAttr.Get()), 0, TotalFrames - 1);
+            return static_cast<float>(FrameIndex) / static_cast<float>(TotalFrames - 1);
+        }
+        default:
+            return 0.f;
+        }
+    }
+
     switch (PreviewKindAttr.Get())
     {
     case EAIMediaPreviewMediaKind::FrameSequence:
@@ -1468,6 +1771,11 @@ float SAIMediaPreviewViewport::GetPlaybackSliderValue() const
 
 int32 SAIMediaPreviewViewport::GetCurrentVideoFrameIndex() const
 {
+    if (bFrameSelectionOnly)
+    {
+        return FMath::Clamp(FMath::Max(0, PreviewFrameIndexAttr.Get()), 0, FMath::Max(0, GetResolvedVideoTotalFrames() - 1));
+    }
+
     const double FrameRate = GetResolvedVideoFrameRate();
     if (FrameRate <= 0.0)
     {
@@ -1488,6 +1796,18 @@ int32 SAIMediaPreviewViewport::GetCurrentVideoFrameIndex() const
         CurrentVideoFrameIndex = FMath::Max(0, PreviewFrameIndexAttr.Get());
     }
     return CurrentVideoFrameIndex;
+}
+
+int32 SAIMediaPreviewViewport::GetResolvedVideoTotalFrames() const
+{
+    const double DurationSeconds = GetResolvedVideoDurationSeconds();
+    const double FrameRate = GetResolvedVideoFrameRate();
+    if (DurationSeconds <= 0.0 || FrameRate <= 0.0)
+    {
+        return 0;
+    }
+
+    return FMath::Max(1, FMath::RoundToInt(DurationSeconds * FrameRate));
 }
 
 void SAIMediaPreviewViewport::BroadcastVideoFrameIndex(bool bCommitted) const
@@ -1525,6 +1845,11 @@ double SAIMediaPreviewViewport::GetResolvedVideoDurationSeconds() const
 
 bool SAIMediaPreviewViewport::CanPlay() const
 {
+    if (bFrameSelectionOnly)
+    {
+        return false;
+    }
+
     if (bPreviewFileExternallyReleased)
     {
         return false;
@@ -1539,6 +1864,25 @@ bool SAIMediaPreviewViewport::CanPlay() const
     default:
         return false;
     }
+}
+
+bool SAIMediaPreviewViewport::CanScrubFrames() const
+{
+    switch (PreviewKindAttr.Get())
+    {
+    case EAIMediaPreviewMediaKind::FrameSequence:
+    case EAIMediaPreviewMediaKind::Image:
+        return PreviewSequenceFilesAttr.Get().Num() > 1;
+    case EAIMediaPreviewMediaKind::Video:
+        return GetResolvedVideoTotalFrames() > 1;
+    default:
+        return false;
+    }
+}
+
+bool SAIMediaPreviewViewport::CanStepSequence() const
+{
+    return IsImageGallery(PreviewKindAttr.Get(), PreviewSequenceFilesAttr.Get());
 }
 
 bool SAIMediaPreviewViewport::IsPlaying() const

@@ -1,6 +1,7 @@
 #include "AIMediaPreviewResolver.h"
 
 #include "AIMediaGraphNode.h"
+#include "AIMediaImageGenerationNode.h"
 #include "AIMediaMediaIONode.h"
 #include "AIMediaUtilityNode.h"
 #include "AIMediaWorkflowAsset.h"
@@ -10,6 +11,70 @@
 
 namespace
 {
+    int32 GetRequestedImageGenerationOutputIndex(const UAIMediaGraphNode* Node, const FName& OutputPinName)
+    {
+        const UAIMediaImageGenerationNode* ImageGenerationNode = Cast<UAIMediaImageGenerationNode>(Node);
+        if (!ImageGenerationNode)
+        {
+            return INDEX_NONE;
+        }
+
+        const int32 OutputCount = FMath::Clamp(ImageGenerationNode->ImageCount, 1, 4);
+        if (OutputCount <= 1)
+        {
+            return OutputPinName == TEXT("Image") || OutputPinName == TEXT("Image 1") ? 0 : INDEX_NONE;
+        }
+
+        const FString OutputPinString = OutputPinName.ToString();
+        if (!OutputPinString.StartsWith(TEXT("Image ")))
+        {
+            return INDEX_NONE;
+        }
+
+        int32 ParsedOneBasedIndex = 0;
+        if (!LexTryParseString(ParsedOneBasedIndex, *OutputPinString.RightChop(6)))
+        {
+            return INDEX_NONE;
+        }
+
+        const int32 RequestedIndex = ParsedOneBasedIndex - 1;
+        return RequestedIndex >= 0 && RequestedIndex < OutputCount ? RequestedIndex : INDEX_NONE;
+    }
+
+    void ApplyImageGenerationPreviewSelection(const UAIMediaGraphNode* Node, const FName& OutputPinName, FAIMediaResolvedPreviewData& InOutData)
+    {
+        const int32 RequestedImageIndex = GetRequestedImageGenerationOutputIndex(Node, OutputPinName);
+        if (RequestedImageIndex == INDEX_NONE || !InOutData.SequenceFiles.IsValidIndex(RequestedImageIndex))
+        {
+            return;
+        }
+
+        const FString SelectedImagePath = InOutData.SequenceFiles[RequestedImageIndex];
+        InOutData.Kind = EAIMediaPreviewMediaKind::Image;
+        InOutData.SequenceFiles = { SelectedImagePath };
+        InOutData.FrameIndex = 0;
+        InOutData.FilePath = SelectedImagePath;
+        InOutData.OutputPath = SelectedImagePath;
+    }
+
+    void NormalizeImageGenerationGalleryPreview(const UAIMediaGraphNode* Node, FAIMediaResolvedPreviewData& InOutData)
+    {
+        if (!Cast<UAIMediaImageGenerationNode>(Node) || InOutData.SequenceFiles.Num() <= 1)
+        {
+            return;
+        }
+
+        InOutData.Kind = EAIMediaPreviewMediaKind::Image;
+        if (InOutData.FilePath.IsEmpty())
+        {
+            InOutData.FilePath = InOutData.SequenceFiles[0];
+        }
+        if (InOutData.OutputPath.IsEmpty())
+        {
+            InOutData.OutputPath = InOutData.FilePath;
+        }
+    }
+
     void ResetPrimaryPreview(FAIMediaNodeProgressInfo& InOutProgress)
     {
         InOutProgress.PreviewFilePath.Reset();
@@ -76,6 +141,15 @@ namespace
                 InOutData.FilePath = InOutData.SequenceFiles[ClampedFrameIndex];
             }
         }
+        else if (InOutData.Kind == EAIMediaPreviewMediaKind::Image)
+        {
+            if (InOutData.SequenceFiles.Num() > 1)
+            {
+                const int32 ClampedFrameIndex = FMath::Clamp(InOutData.FrameIndex, 0, InOutData.SequenceFiles.Num() - 1);
+                InOutData.FrameIndex = ClampedFrameIndex;
+                InOutData.FilePath = InOutData.SequenceFiles[ClampedFrameIndex];
+            }
+        }
         else if (InOutData.Kind == EAIMediaPreviewMediaKind::None)
         {
             if (InOutData.SequenceFiles.Num() > 1)
@@ -93,7 +167,8 @@ namespace
             }
         }
 
-        if (InOutData.Kind != EAIMediaPreviewMediaKind::FrameSequence)
+        if (InOutData.Kind != EAIMediaPreviewMediaKind::FrameSequence
+            && !(InOutData.Kind == EAIMediaPreviewMediaKind::Image && InOutData.SequenceFiles.Num() > 1))
         {
             InOutData.SequenceFiles.Reset();
             InOutData.FrameIndex = 0;
@@ -116,7 +191,11 @@ namespace
             return false;
         }
 
-        if (InOutData.Kind == EAIMediaPreviewMediaKind::FrameSequence && !InOutData.SequenceFiles.IsEmpty())
+        const bool bHasSelectableImageGallery =
+            InOutData.Kind == EAIMediaPreviewMediaKind::Image
+            && InOutData.SequenceFiles.Num() > 1;
+        if ((InOutData.Kind == EAIMediaPreviewMediaKind::FrameSequence || bHasSelectableImageGallery)
+            && !InOutData.SequenceFiles.IsEmpty())
         {
             if (const FAIMediaNodeViewState* ViewState = WorkflowAsset->FindNodeViewState(Node->NodeGuid))
             {
@@ -162,7 +241,7 @@ namespace
         });
     }
 
-    bool BuildResolvedDataFromSnapshot(const UAIMediaWorkflowAsset* WorkflowAsset, const UAIMediaGraphNode* Node, FAIMediaResolvedPreviewData& OutData)
+    bool BuildResolvedDataFromSnapshot(const UAIMediaWorkflowAsset* WorkflowAsset, const UAIMediaGraphNode* Node, const FName& OutputPinName, FAIMediaResolvedPreviewData& OutData)
     {
         if (!WorkflowAsset || !Node)
         {
@@ -183,13 +262,15 @@ namespace
             OutData.SequenceFiles = Snapshot->ResolvedFiles;
             OutData.UpdatedAt = Snapshot->UpdatedAt;
             OutData.FrameIndex = 0;
+            ApplyImageGenerationPreviewSelection(Node, OutputPinName, OutData);
+            NormalizeImageGenerationGalleryPreview(Node, OutData);
             return ApplyViewStateSelection(WorkflowAsset, Node, OutData);
         }
 
         return false;
     }
 
-    bool BuildResolvedDataFromLegacyProgress(const UAIMediaWorkflowAsset* WorkflowAsset, const UAIMediaGraphNode* Node, FAIMediaResolvedPreviewData& OutData)
+    bool BuildResolvedDataFromLegacyProgress(const UAIMediaWorkflowAsset* WorkflowAsset, const UAIMediaGraphNode* Node, const FName& OutputPinName, FAIMediaResolvedPreviewData& OutData)
     {
         if (!WorkflowAsset || !Node)
         {
@@ -213,6 +294,8 @@ namespace
         OutData.SequenceFiles = Node->ProgressInfo.PreviewSequenceFiles;
         OutData.UpdatedAt = Node->ProgressInfo.UpdatedAt;
         OutData.FrameIndex = Node->ProgressInfo.PreviewFrameIndex;
+        ApplyImageGenerationPreviewSelection(Node, OutputPinName, OutData);
+        NormalizeImageGenerationGalleryPreview(Node, OutData);
         return ApplyViewStateSelection(WorkflowAsset, Node, OutData)
             && DoesResolvedPreviewDataExist(OutData);
     }
@@ -322,11 +405,11 @@ namespace
 
         if (!Node->IsRealtimeNode())
         {
-            if (BuildResolvedDataFromSnapshot(WorkflowAsset, Node, OutData))
+            if (BuildResolvedDataFromSnapshot(WorkflowAsset, Node, OutputPinName, OutData))
             {
                 return true;
             }
-            if (BuildResolvedDataFromLegacyProgress(WorkflowAsset, Node, OutData))
+            if (BuildResolvedDataFromLegacyProgress(WorkflowAsset, Node, OutputPinName, OutData))
             {
                 return true;
             }

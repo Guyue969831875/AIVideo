@@ -124,6 +124,8 @@ Do not maintain separate Mac/Win plugin versions.
   - preview windows must be reopenable and brought back to front from node double-click
   - image generation source pins reject non-image inputs at connection time
   - image generation and snapshot node interaction rules are shared across both platforms
+  - normal sequence/video node thumbnails still use hover-play, but expanded preview stays click-to-play only
+  - `Snapshot Frame` source preview is frame-selection-only: no hover-play, no click-to-play, slider drives both inline and expanded preview in sync
 
 ## Next steps
 

@@ -36,6 +36,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaRenderSequenceAutomationTest, "AIMedia.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaMediaIOEncodeDecodeAutomationTest, "AIMedia.Editor.MediaIO.EncodeDecodeCompletes", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaPreviewResolverAutomationTest, "AIMedia.Editor.PreviewResolver.RealtimeChain", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaRealtimeDisconnectCleanupAutomationTest, "AIMedia.Editor.RealtimeNodes.CleanupOnDisconnect", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaImageGenerationPinRebuildAutomationTest, "AIMedia.Editor.ImageGeneration.PreserveLinksOnCountChange", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaImageGenerationPreviewAutomationTest, "AIMedia.Editor.ImageGeneration.PinPreviewUsesSingleImage", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 namespace
 {
@@ -1911,6 +1913,178 @@ bool FAIMediaRenderRefreshAutomationTest::RunTest(const FString& Parameters)
     ADD_LATENT_AUTOMATION_COMMAND(FAIMediaStartRenderRefreshCommand(Context));
     ADD_LATENT_AUTOMATION_COMMAND(FAIMediaWaitForRenderRefreshWorkflowCommand(Context));
     ADD_LATENT_AUTOMATION_COMMAND(FAIMediaAssertRenderRefreshCommand(Context));
+    return true;
+}
+
+bool FAIMediaImageGenerationPinRebuildAutomationTest::RunTest(const FString& Parameters)
+{
+    UAIMediaWorkflowAsset* Workflow = NewObject<UAIMediaWorkflowAsset>(GetTransientPackage(), NAME_None, RF_Transactional);
+    Workflow->Graph = NewObject<UAIMediaGraph>(Workflow, NAME_None, RF_Transactional);
+
+    UAIMediaMediaIONode* ImportImage = AddWorkflowNode<UAIMediaMediaIONode>(Workflow, -300, 0);
+    ImportImage->Operation = EAIMediaMediaIOOperation::ImportImage;
+    ImportImage->Pins.Reset();
+    ImportImage->AllocateDefaultPins();
+
+    UAIMediaImageGenerationNode* ImageGenerationNode = AddWorkflowNode<UAIMediaImageGenerationNode>(Workflow, 0, 0);
+    ImageGenerationNode->Operation = EAIMediaImageGenerationOperation::ImageToImage;
+    ImageGenerationNode->Pins.Reset();
+    ImageGenerationNode->ImageCount = 1;
+    ImageGenerationNode->AllocateDefaultPins();
+
+    UAIMediaUtilityNode* PreviewNode = AddWorkflowNode<UAIMediaUtilityNode>(Workflow, 320, 0);
+    PreviewNode->Operation = EAIMediaUtilityOperation::Preview;
+    PreviewNode->Pins.Reset();
+    PreviewNode->AllocateDefaultPins();
+
+    TestTrue(TEXT("Connect import image to image generation source"), ConnectPinsByName(ImportImage, TEXT("Image"), ImageGenerationNode, TEXT("Source")));
+    TestTrue(TEXT("Connect image generation output to preview"), ConnectPinsByName(ImageGenerationNode, TEXT("Image"), PreviewNode, TEXT("Source")));
+
+    ImageGenerationNode->ImageCount = 3;
+    ImageGenerationNode->RebuildPinsPreservingLinks();
+
+    UEdGraphPin* SourcePin = nullptr;
+    UEdGraphPin* Image1Pin = nullptr;
+    UEdGraphPin* Image2Pin = nullptr;
+    UEdGraphPin* Image3Pin = nullptr;
+    for (UEdGraphPin* Pin : ImageGenerationNode->Pins)
+    {
+        if (!Pin)
+        {
+            continue;
+        }
+
+        if (Pin->Direction == EGPD_Input && Pin->PinName == TEXT("Source"))
+        {
+            SourcePin = Pin;
+        }
+        else if (Pin->Direction == EGPD_Output && Pin->PinName == TEXT("Image 1"))
+        {
+            Image1Pin = Pin;
+        }
+        else if (Pin->Direction == EGPD_Output && Pin->PinName == TEXT("Image 2"))
+        {
+            Image2Pin = Pin;
+        }
+        else if (Pin->Direction == EGPD_Output && Pin->PinName == TEXT("Image 3"))
+        {
+            Image3Pin = Pin;
+        }
+    }
+
+    TestNotNull(TEXT("Source pin still exists after increasing count"), SourcePin);
+    TestNotNull(TEXT("Image 1 pin exists after increasing count"), Image1Pin);
+    TestNotNull(TEXT("Image 2 pin exists after increasing count"), Image2Pin);
+    TestNotNull(TEXT("Image 3 pin exists after increasing count"), Image3Pin);
+    TestTrue(TEXT("Source connection survives count increase"), SourcePin && SourcePin->LinkedTo.Num() == 1);
+    TestTrue(TEXT("Existing output remaps to Image 1 on count increase"), Image1Pin && Image1Pin->LinkedTo.Num() == 1);
+    TestTrue(TEXT("New Image 2 pin starts unconnected"), Image2Pin && Image2Pin->LinkedTo.IsEmpty());
+    TestTrue(TEXT("New Image 3 pin starts unconnected"), Image3Pin && Image3Pin->LinkedTo.IsEmpty());
+
+    ImageGenerationNode->ImageCount = 1;
+    ImageGenerationNode->RebuildPinsPreservingLinks();
+
+    UEdGraphPin* RestoredImagePin = nullptr;
+    SourcePin = nullptr;
+    for (UEdGraphPin* Pin : ImageGenerationNode->Pins)
+    {
+        if (!Pin)
+        {
+            continue;
+        }
+
+        if (Pin->Direction == EGPD_Input && Pin->PinName == TEXT("Source"))
+        {
+            SourcePin = Pin;
+        }
+        else if (Pin->Direction == EGPD_Output && Pin->PinName == TEXT("Image"))
+        {
+            RestoredImagePin = Pin;
+        }
+    }
+
+    TestNotNull(TEXT("Source pin still exists after reducing count"), SourcePin);
+    TestNotNull(TEXT("Single image pin restored after reducing count"), RestoredImagePin);
+    TestTrue(TEXT("Source connection survives count decrease"), SourcePin && SourcePin->LinkedTo.Num() == 1);
+    TestTrue(TEXT("Image 1 remaps back to single image output"), RestoredImagePin && RestoredImagePin->LinkedTo.Num() == 1);
+
+    return true;
+}
+
+bool FAIMediaImageGenerationPreviewAutomationTest::RunTest(const FString& Parameters)
+{
+    if (!GEditor)
+    {
+        AddError(TEXT("GEditor is unavailable for image generation preview automation test."));
+        return false;
+    }
+
+    UAIMediaEditorSubsystem* Subsystem = GEditor->GetEditorSubsystem<UAIMediaEditorSubsystem>();
+    TestNotNull(TEXT("Editor subsystem exists for image generation preview automation test"), Subsystem);
+    if (!Subsystem)
+    {
+        return false;
+    }
+
+    const FString TempRoot = GetAutomationTestDirectory(TEXT("AIMediaImageGenerationPreview"));
+    IFileManager::Get().MakeDirectory(*TempRoot, true);
+    const FString Image1 = TempRoot / TEXT("image_1.png");
+    const FString Image2 = TempRoot / TEXT("image_2.png");
+    const FString Image3 = TempRoot / TEXT("image_3.png");
+    TestTrue(TEXT("Create image 1"), SavePngFile(Image1, 8, 8, FColor::Red));
+    TestTrue(TEXT("Create image 2"), SavePngFile(Image2, 8, 8, FColor::Green));
+    TestTrue(TEXT("Create image 3"), SavePngFile(Image3, 8, 8, FColor::Blue));
+
+    UAIMediaWorkflowAsset* Workflow = NewObject<UAIMediaWorkflowAsset>(GetTransientPackage(), NAME_None, RF_Transactional);
+    Workflow->Graph = NewObject<UAIMediaGraph>(Workflow, NAME_None, RF_Transactional);
+
+    UAIMediaImageGenerationNode* ImageGenerationNode = AddWorkflowNode<UAIMediaImageGenerationNode>(Workflow, 0, 0);
+    ImageGenerationNode->Operation = EAIMediaImageGenerationOperation::TextToImage;
+    ImageGenerationNode->Pins.Reset();
+    ImageGenerationNode->ImageCount = 3;
+    ImageGenerationNode->AllocateDefaultPins();
+
+    UAIMediaUtilityNode* PreviewNode = AddWorkflowNode<UAIMediaUtilityNode>(Workflow, 280, 0);
+    PreviewNode->Operation = EAIMediaUtilityOperation::Preview;
+    PreviewNode->Pins.Reset();
+    PreviewNode->AllocateDefaultPins();
+
+    TestTrue(TEXT("Connect Image 2 output to preview"), ConnectPinsByName(ImageGenerationNode, TEXT("Image 2"), PreviewNode, TEXT("Source")));
+
+    FAIMediaNodeOutputSnapshot Snapshot;
+    Snapshot.DataType = EAIMediaDataType::Image;
+    Snapshot.PrimaryPath = Image1;
+    Snapshot.ResolvedFiles = { Image1, Image2, Image3 };
+    Snapshot.PreviewKind = EAIMediaPreviewMediaKind::Image;
+    Snapshot.PreviewPath = Image1;
+    Snapshot.bOutputReady = true;
+    Snapshot.Revision = 1;
+    Snapshot.UpdatedAt = FDateTime::UtcNow();
+    Workflow->SetNodeOutputSnapshot(ImageGenerationNode->NodeGuid, Snapshot);
+
+    FAIMediaNodeViewState ViewState;
+    ViewState.SelectedFrameIndex = 2;
+    ViewState.UpdatedAt = Snapshot.UpdatedAt + FTimespan::FromSeconds(1.0);
+    Workflow->SetNodeViewState(ImageGenerationNode->NodeGuid, ViewState);
+
+    FAIMediaResolvedPreviewData GalleryPreviewData;
+    TestTrue(TEXT("Image generation node preview resolves from snapshot"), AIMediaPreviewResolver::ResolveDisplayPreviewData(Workflow, ImageGenerationNode, GalleryPreviewData));
+    TestEqual(TEXT("Image generation node preview remains image kind"), GalleryPreviewData.Kind, EAIMediaPreviewMediaKind::Image);
+    TestEqual(TEXT("Image generation node preview keeps full image gallery"), GalleryPreviewData.SequenceFiles.Num(), 3);
+    TestEqual(TEXT("Image generation node preview uses selected gallery image"), GalleryPreviewData.FilePath, Image3);
+
+    FAIMediaResolvedPreviewData PinPreviewData;
+    TestTrue(TEXT("Downstream preview resolves selected output pin"), AIMediaPreviewResolver::ResolveDisplayPreviewData(Workflow, PreviewNode, PinPreviewData));
+    TestEqual(TEXT("Downstream preview remains image kind"), PinPreviewData.Kind, EAIMediaPreviewMediaKind::Image);
+    TestTrue(TEXT("Downstream preview does not expose gallery as sequence"), PinPreviewData.SequenceFiles.IsEmpty());
+    TestEqual(TEXT("Downstream preview resolves Image 2 only"), PinPreviewData.FilePath, Image2);
+
+    Subsystem->ExecuteNodeOnly(Workflow, PreviewNode);
+    TestEqual(TEXT("Immediate preview execution succeeds"), PreviewNode->ProgressInfo.Status, EAIMediaNodeExecutionStatus::Succeeded);
+    TestEqual(TEXT("Immediate preview execution keeps image kind"), PreviewNode->ProgressInfo.PreviewKind, EAIMediaPreviewMediaKind::Image);
+    TestTrue(TEXT("Immediate preview execution keeps a single preview image"), PreviewNode->ProgressInfo.PreviewSequenceFiles.IsEmpty());
+    TestEqual(TEXT("Immediate preview execution uses Image 2"), PreviewNode->ProgressInfo.PreviewFilePath, Image2);
+
     return true;
 }
 
