@@ -67,7 +67,8 @@ enum class EAIMediaMediaIOOperation : uint8
     ExportSequence,
     EncodeVideo,
     DecodeVideo,
-    PreviewMedia
+    PreviewMedia,
+    SnapshotFrame
 };
 
 UENUM(BlueprintType)
@@ -108,6 +109,36 @@ enum class EAIMediaComfyOperation : uint8
     OverrideParameters,
     SubmitJob,
     FetchResult
+};
+
+UENUM(BlueprintType)
+enum class EAIMediaImageGenerationOperation : uint8
+{
+    TextToImage,
+    ImageToImage
+};
+
+UENUM(BlueprintType)
+enum class EAIMediaImageGenerationAspectRatio : uint8
+{
+    Square,
+    Landscape3x2,
+    Portrait2x3,
+    Landscape16x9,
+    Portrait9x16,
+    Landscape4x3,
+    Portrait3x4,
+    Ultrawide21x9,
+    Custom
+};
+
+UENUM(BlueprintType)
+enum class EAIMediaImageGenerationModel : uint8
+{
+    ProjectDefault UMETA(DisplayName = "GPTimage2"),
+    GPTimage2Pro UMETA(DisplayName = "GPTimage2Pro"),
+    BananaPro UMETA(DisplayName = "bananaPro"),
+    Banana2 UMETA(DisplayName = "banana2")
 };
 
 UENUM(BlueprintType)

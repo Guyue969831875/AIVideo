@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AIMediaEditorSubsystem.h"
 #include "CoreMinimal.h"
 #include "AIMediaTypes.h"
 #include "Styling/SlateBrush.h"
@@ -10,6 +11,8 @@ DECLARE_DELEGATE_OneParam(FAIMediaOnSplitRatioChanged, float);
 
 class SAIMediaCompareThumbnail final : public SCompoundWidget
 {
+    SLATE_DECLARE_WIDGET(SAIMediaCompareThumbnail, SCompoundWidget)
+
 public:
     SLATE_BEGIN_ARGS(SAIMediaCompareThumbnail)
         : _PreviewHeight(90.f)
@@ -38,11 +41,14 @@ public:
 
 private:
     FOptionalSize GetViewportWidth() const;
+    float GetSideDisplayWidth(bool bLeftSide) const;
+    void SyncSplitRatioFromAttribute();
     void UpdateSplitFromCursor(const FGeometry& MyGeometry, const FVector2D& ScreenSpacePosition);
     const FSlateBrush* GetBrushForSide(bool bLeftSide) const;
     void RefreshBrushForSide(bool bLeftSide) const;
     void RefreshTexture(const FString& DesiredPath, TStrongObjectPtr<UTexture2D>& TextureSlot, FString& CachedPath, bool& bLoadAttempted, FSlateBrush& BrushSlot) const;
     void OpenExpandedPreviewWindow() const;
+    void HandleExpandedWindowClosed(const TSharedRef<SWindow>& ClosedWindow) const;
     void HandleNodeRefreshRequested(const struct FAIMediaNodeRefreshNotification& Notification) const;
     void ApplyPendingNodeRefresh() const;
 

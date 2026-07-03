@@ -2,10 +2,13 @@
 
 #include "AIMediaEditorSubsystem.h"
 #include "AIMediaGraphNode.h"
+#include "AIMediaImageGenerationNode.h"
+#include "AIMediaMediaIONode.h"
 #include "AIMediaPreviewResolver.h"
 #include "AIMediaUtilityNode.h"
 #include "AIMediaWorkflowEditorToolkit.h"
 #include "AIMediaWorkflowAsset.h"
+#include "Brushes/SlateRoundedBoxBrush.h"
 #include "Editor.h"
 #include "GraphEditorSettings.h"
 #include "Misc/PackageName.h"
@@ -17,18 +20,38 @@
 #include "UObject/SavePackage.h"
 #include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SComboBox.h"
+#include "Widgets/Input/SMultiLineEditableTextBox.h"
+#include "Widgets/Input/SNumericEntryBox.h"
+#include "Widgets/Input/SSegmentedControl.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Notifications/SProgressBar.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Styling/AppStyle.h"
+#include "Framework/Text/TextLayout.h"
+
+SLATE_IMPLEMENT_WIDGET(SAIMediaGraphNode)
+
+void SAIMediaGraphNode::PrivateRegisterAttributes(FSlateAttributeInitializer&)
+{
+}
 
 namespace
 {
+    struct FAIMediaSnapshotSourcePreview
+    {
+        FAIMediaResolvedPreviewData PreviewData;
+        TMap<FString, FString> Metadata;
+    };
+
     static FAIMediaResolvedPreviewData GetComparePreviewData(const UAIMediaUtilityNode* UtilityNode, bool bLeftSide);
     static FAIMediaResolvedPreviewData GetNodePreviewData(const UAIMediaGraphNode* Node);
+    static FAIMediaSnapshotSourcePreview GetSnapshotSourcePreviewData(const UAIMediaMediaIONode* MediaNode);
     static float GetStoredCompareSplitRatio(const UAIMediaUtilityNode* UtilityNode);
+    static void MarkNodeConfigurationDirty(UAIMediaGraphNode* Node);
+    static void NotifyNodeConfigurationChanged(UAIMediaGraphNode* Node);
 
     static void SaveWorkflowAssetIfPossible(UAIMediaWorkflowAsset* WorkflowAsset)
     {
@@ -55,6 +78,16 @@ namespace
         SaveArgs.SaveFlags = SAVE_NoError;
         SaveArgs.Error = GWarn;
         UPackage::SavePackage(Package, WorkflowAsset, *PackageFileName, SaveArgs);
+    }
+
+    static const FSlateBrush* GetAspectRatioOutlineBrush()
+    {
+        static const FSlateRoundedBoxBrush Brush(
+            FLinearColor::Transparent,
+            3.0f,
+            FLinearColor(0.95f, 0.95f, 0.95f, 0.95f),
+            1.2f);
+        return &Brush;
     }
 
     static void UpdatePreviewFrameSelection(UAIMediaGraphNode* Node, int32 NewFrameIndex, bool bPersistToDisk)
@@ -99,6 +132,88 @@ namespace
                     Package->MarkPackageDirty();
                 }
 
+                SaveWorkflowAssetIfPossible(WorkflowAsset);
+            }
+        }
+    }
+
+    static bool TryParseMetadataDouble(const TMap<FString, FString>& Metadata, const FString& Key, double& OutValue)
+    {
+        const FString* FoundValue = Metadata.Find(Key);
+        if (!FoundValue)
+        {
+            return false;
+        }
+
+        FString Left;
+        FString Right;
+        if (FoundValue->Split(TEXT("/"), &Left, &Right))
+        {
+            double Numerator = 0.0;
+            double Denominator = 0.0;
+            if (LexTryParseString(Numerator, *Left.TrimStartAndEnd())
+                && LexTryParseString(Denominator, *Right.TrimStartAndEnd())
+                && !FMath::IsNearlyZero(Denominator))
+            {
+                OutValue = Numerator / Denominator;
+                return true;
+            }
+        }
+
+        return LexTryParseString(OutValue, *FoundValue->TrimStartAndEnd());
+    }
+
+    static double GetSnapshotSourceMetadataDouble(const UAIMediaMediaIONode* MediaNode, const FString& Key)
+    {
+        const FAIMediaSnapshotSourcePreview SourcePreview = GetSnapshotSourcePreviewData(MediaNode);
+        double Value = 0.0;
+        return TryParseMetadataDouble(SourcePreview.Metadata, Key, Value) ? Value : 0.0;
+    }
+
+    static void UpdateSnapshotFrameSelection(UAIMediaMediaIONode* MediaNode, int32 NewFrameIndex, bool bPersistToDisk)
+    {
+        if (!MediaNode || MediaNode->Operation != EAIMediaMediaIOOperation::SnapshotFrame)
+        {
+            return;
+        }
+
+        const FAIMediaSnapshotSourcePreview SourcePreview = GetSnapshotSourcePreviewData(MediaNode);
+        int32 ClampedFrameIndex = FMath::Max(0, NewFrameIndex);
+        if (SourcePreview.PreviewData.Kind == EAIMediaPreviewMediaKind::FrameSequence && !SourcePreview.PreviewData.SequenceFiles.IsEmpty())
+        {
+            ClampedFrameIndex = FMath::Clamp(NewFrameIndex, 0, SourcePreview.PreviewData.SequenceFiles.Num() - 1);
+        }
+
+        if (MediaNode->SnapshotFrameIndex == ClampedFrameIndex && !bPersistToDisk)
+        {
+            return;
+        }
+
+        if (bPersistToDisk)
+        {
+            MediaNode->Modify();
+        }
+        MediaNode->SnapshotFrameIndex = ClampedFrameIndex;
+
+        if (UAIMediaWorkflowAsset* WorkflowAsset = MediaNode->GetTypedOuter<UAIMediaWorkflowAsset>())
+        {
+            FAIMediaNodeViewState ViewState;
+            if (const FAIMediaNodeViewState* ExistingState = WorkflowAsset->FindNodeViewState(MediaNode->NodeGuid))
+            {
+                ViewState = *ExistingState;
+            }
+            ViewState.SelectedFrameIndex = ClampedFrameIndex;
+            ViewState.UpdatedAt = FDateTime::UtcNow();
+            WorkflowAsset->SetNodeViewState(MediaNode->NodeGuid, ViewState);
+
+            if (bPersistToDisk)
+            {
+                WorkflowAsset->Modify();
+                WorkflowAsset->MarkPackageDirty();
+                if (UPackage* Package = WorkflowAsset->GetOutermost())
+                {
+                    Package->MarkPackageDirty();
+                }
                 SaveWorkflowAssetIfPossible(WorkflowAsset);
             }
         }
@@ -161,6 +276,49 @@ namespace
         return PreviewData;
     }
 
+    static FAIMediaSnapshotSourcePreview GetSnapshotSourcePreviewData(const UAIMediaMediaIONode* MediaNode)
+    {
+        FAIMediaSnapshotSourcePreview Result;
+        if (!MediaNode || MediaNode->Operation != EAIMediaMediaIOOperation::SnapshotFrame)
+        {
+            return Result;
+        }
+
+        const UAIMediaWorkflowAsset* WorkflowAsset = MediaNode->GetTypedOuter<UAIMediaWorkflowAsset>();
+        if (!WorkflowAsset)
+        {
+            return Result;
+        }
+
+        for (const UEdGraphPin* Pin : MediaNode->Pins)
+        {
+            if (!Pin || Pin->Direction != EGPD_Input || Pin->PinName != TEXT("Source"))
+            {
+                continue;
+            }
+
+            for (const UEdGraphPin* LinkedPin : Pin->LinkedTo)
+            {
+                const UAIMediaGraphNode* SourceNode = LinkedPin ? Cast<UAIMediaGraphNode>(LinkedPin->GetOwningNode()) : nullptr;
+                if (!SourceNode)
+                {
+                    continue;
+                }
+
+                if (AIMediaPreviewResolver::ResolveDisplayPreviewData(WorkflowAsset, SourceNode, Result.PreviewData))
+                {
+                    if (const FAIMediaNodeOutputSnapshot* Snapshot = WorkflowAsset->FindNodeOutputSnapshot(SourceNode->NodeGuid))
+                    {
+                        Result.Metadata = Snapshot->Metadata;
+                    }
+                    return Result;
+                }
+            }
+        }
+
+        return Result;
+    }
+
     static float GetStoredCompareSplitRatio(const UAIMediaUtilityNode* UtilityNode)
     {
         if (!UtilityNode)
@@ -181,11 +339,61 @@ namespace
 
         return FMath::Clamp(UtilityNode->CompareSplit, 0.f, 1.f);
     }
+
+    static void MarkNodeConfigurationDirty(UAIMediaGraphNode* Node)
+    {
+        if (!Node)
+        {
+            return;
+        }
+
+        Node->MarkPackageDirty();
+        if (UAIMediaWorkflowAsset* WorkflowAsset = Node->GetTypedOuter<UAIMediaWorkflowAsset>())
+        {
+            WorkflowAsset->MarkPackageDirty();
+            if (UPackage* Package = WorkflowAsset->GetOutermost())
+            {
+                Package->MarkPackageDirty();
+            }
+        }
+    }
+
+    static void NotifyNodeConfigurationChanged(UAIMediaGraphNode* Node)
+    {
+        if (!Node)
+        {
+            return;
+        }
+
+        if (UEdGraph* Graph = Node->GetGraph())
+        {
+            Graph->NotifyGraphChanged();
+        }
+    }
 }
 
 void SAIMediaGraphNode::Construct(const FArguments& InArgs, UAIMediaGraphNode* InNode)
 {
     GraphNode = InNode;
+    ImageGenerationModelOptions =
+    {
+        MakeShared<EAIMediaImageGenerationModel>(EAIMediaImageGenerationModel::ProjectDefault),
+        MakeShared<EAIMediaImageGenerationModel>(EAIMediaImageGenerationModel::GPTimage2Pro),
+        MakeShared<EAIMediaImageGenerationModel>(EAIMediaImageGenerationModel::BananaPro),
+        MakeShared<EAIMediaImageGenerationModel>(EAIMediaImageGenerationModel::Banana2)
+    };
+    ImageGenerationAspectRatioOptions =
+    {
+        MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Square),
+        MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Landscape3x2),
+        MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Portrait2x3),
+        MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Landscape16x9),
+        MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Portrait9x16),
+        MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Landscape4x3),
+        MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Portrait3x4),
+        MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Ultrawide21x9),
+        MakeShared<EAIMediaImageGenerationAspectRatio>(EAIMediaImageGenerationAspectRatio::Custom)
+    };
     SetCursor(EMouseCursor::CardinalCross);
     UpdateGraphNode();
 }
@@ -199,124 +407,415 @@ void SAIMediaGraphNode::UpdateGraphNode()
 
     this->GetOrAddSlot(ENodeZone::Center)
     [
-        SNew(SBorder)
-        .BorderImage(FAppStyle::GetBrush("Graph.Node.Body"))
-        .Padding(6.f)
-        .BorderBackgroundColor_Lambda([this]()
-        {
-            if (const UAIMediaGraphNode* Node = GetAIMediaNode())
-            {
-                return Node->GetDisplayColor();
-            }
-            return FLinearColor(0.1f, 0.1f, 0.1f);
-        })
+        SNew(SBox)
+        .WidthOverride(this, &SAIMediaGraphNode::GetNodeWidthOverride)
+        .MinDesiredWidth(this, &SAIMediaGraphNode::GetNodeMinDesiredWidth)
         [
-            SNew(SVerticalBox)
-            + SVerticalBox::Slot()
-            .AutoHeight()
+            SNew(SBorder)
+            .BorderImage(FAppStyle::GetBrush("Graph.Node.Body"))
+            .Padding(6.f)
+            .BorderBackgroundColor_Lambda([this]()
+            {
+                if (const UAIMediaGraphNode* Node = GetAIMediaNode())
+                {
+                    return Node->GetDisplayColor();
+                }
+                return FLinearColor(0.1f, 0.1f, 0.1f);
+            })
             [
-                SNew(SHorizontalBox)
-                + SHorizontalBox::Slot()
-                .AutoWidth()
-                .VAlign(VAlign_Center)
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot()
+                .AutoHeight()
                 [
-                    SNew(SImage)
-                    .Image(this, &SAIMediaGraphNode::GetStatusBrush)
-                    .ColorAndOpacity(this, &SAIMediaGraphNode::GetStatusColor)
-                ]
-                + SHorizontalBox::Slot()
-                .FillWidth(1.f)
-                .Padding(6.f, 0.f)
-                .VAlign(VAlign_Center)
-                [
-                    SNew(STextBlock)
-                    .Text_Lambda([this]()
-                    {
-                        if (const UAIMediaGraphNode* Node = GetAIMediaNode())
-                        {
-                            return Node->GetNodeTitle(ENodeTitleType::ListView);
-                        }
-                        return FText::GetEmpty();
-                    })
-                    .TextStyle(FAppStyle::Get(), "Graph.Node.NodeTitle")
-                ]
-                + SHorizontalBox::Slot()
-                .AutoWidth()
-                .VAlign(VAlign_Center)
-                [
-                        SNew(SHorizontalBox)
-                        + SHorizontalBox::Slot()
-                        .AutoWidth()
-                        .VAlign(VAlign_Center)
-                        [
-                            SNew(STextBlock)
-                            .Visibility(this, &SAIMediaGraphNode::GetRealtimeIndicatorVisibility)
-                            .Text(FText::FromString(TEXT("●")))
-                            .ColorAndOpacity(FLinearColor(0.16f, 0.82f, 0.28f))
-                        ]
+                    SNew(SHorizontalBox)
                     + SHorizontalBox::Slot()
                     .AutoWidth()
-                    .Padding(4.f, 0.f, 0.f, 0.f)
+                    .VAlign(VAlign_Center)
                     [
-                        SNew(SButton)
-                        .Visibility(this, &SAIMediaGraphNode::GetRunButtonVisibility)
-                        .Text(FText::FromString(TEXT("Run")))
-                        .OnClicked(this, &SAIMediaGraphNode::HandleRunNodeClicked)
+                        SNew(SImage)
+                        .Image(this, &SAIMediaGraphNode::GetStatusBrush)
+                        .ColorAndOpacity(this, &SAIMediaGraphNode::GetStatusColor)
                     ]
-                ]
-            ]
-            + SVerticalBox::Slot()
-            .AutoHeight()
-            .Padding(0.f, 6.f, 0.f, 4.f)
-            [
-                SNew(SHorizontalBox)
-                + SHorizontalBox::Slot()
-                .FillWidth(1.f)
-                [
-                    SAssignNew(LeftNodeBox, SVerticalBox)
-                ]
-                + SHorizontalBox::Slot()
-                .FillWidth(1.f)
-                .HAlign(HAlign_Right)
-                [
-                    SAssignNew(RightNodeBox, SVerticalBox)
-                ]
-            ]
-            + SVerticalBox::Slot()
-            .AutoHeight()
-            [
-                SNew(SBox)
-                .Visibility(this, &SAIMediaGraphNode::GetProgressVisibility)
-                [
-                    SNew(SVerticalBox)
-                    + SVerticalBox::Slot()
-                    .AutoHeight()
+                    + SHorizontalBox::Slot()
+                    .FillWidth(1.f)
+                    .Padding(6.f, 0.f)
+                    .VAlign(VAlign_Center)
                     [
-                        SNew(SProgressBar)
-                        .Percent(this, &SAIMediaGraphNode::GetProgressValue)
+                        SNew(STextBlock)
+                        .Text_Lambda([this]()
+                        {
+                            if (const UAIMediaGraphNode* Node = GetAIMediaNode())
+                            {
+                                return Node->GetNodeTitle(ENodeTitleType::ListView);
+                            }
+                            return FText::GetEmpty();
+                        })
+                        .TextStyle(FAppStyle::Get(), "Graph.Node.NodeTitle")
                     ]
-                    + SVerticalBox::Slot()
-                    .AutoHeight()
-                    .Padding(0.f, 4.f, 0.f, 0.f)
+                    + SHorizontalBox::Slot()
+                    .AutoWidth()
+                    .VAlign(VAlign_Center)
                     [
-                        SNew(SHorizontalBox)
-                        + SHorizontalBox::Slot()
-                        .FillWidth(1.f)
-                        [
-                            SNew(STextBlock)
-                            .Text(this, &SAIMediaGraphNode::GetStatusText)
-                            .AutoWrapText(true)
-                        ]
+                            SNew(SHorizontalBox)
+                            + SHorizontalBox::Slot()
+                            .AutoWidth()
+                            .VAlign(VAlign_Center)
+                            [
+                                SNew(STextBlock)
+                                .Visibility(this, &SAIMediaGraphNode::GetRealtimeIndicatorVisibility)
+                                .Text(FText::FromString(TEXT("●")))
+                                .ColorAndOpacity(FLinearColor(0.16f, 0.82f, 0.28f))
+                            ]
                         + SHorizontalBox::Slot()
                         .AutoWidth()
-                        .Padding(8.f, 0.f, 0.f, 0.f)
+                        .Padding(4.f, 0.f, 0.f, 0.f)
                         [
-                            SNew(STextBlock)
-                            .Text(this, &SAIMediaGraphNode::GetProgressText)
+                            SNew(SButton)
+                            .Visibility(this, &SAIMediaGraphNode::GetRunButtonVisibility)
+                            .Text(FText::FromString(TEXT("Run")))
+                            .OnClicked(this, &SAIMediaGraphNode::HandleRunNodeClicked)
                         ]
                     ]
                 ]
-            ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.f, 6.f, 0.f, 4.f)
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot()
+                    .FillWidth(1.f)
+                    [
+                        SAssignNew(LeftNodeBox, SVerticalBox)
+                    ]
+                    + SHorizontalBox::Slot()
+                    .FillWidth(1.f)
+                    .HAlign(HAlign_Right)
+                    [
+                        SAssignNew(RightNodeBox, SVerticalBox)
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.f, 4.f, 0.f, 0.f)
+                [
+                    SNew(SBox)
+                    .Visibility(this, &SAIMediaGraphNode::GetImageGenerationControlsVisibility)
+                    [
+                        SNew(SBorder)
+                        .Padding(8.f)
+                        .BorderImage(FAppStyle::GetBrush("WhiteBrush"))
+                        .BorderBackgroundColor(FLinearColor(0.04f, 0.05f, 0.08f, 0.6f))
+                        [
+                            SNew(SVerticalBox)
+                            + SVerticalBox::Slot()
+                            .AutoHeight()
+                            [
+                                SNew(SSegmentedControl<EAIMediaImageGenerationOperation>)
+                                .Value(this, &SAIMediaGraphNode::GetImageGenerationOperation)
+                                .OnValueChanged(this, &SAIMediaGraphNode::HandleImageGenerationOperationChanged)
+                                + SSegmentedControl<EAIMediaImageGenerationOperation>::Slot(EAIMediaImageGenerationOperation::TextToImage)
+                                .Text(FText::FromString(TEXT("Text")))
+                                + SSegmentedControl<EAIMediaImageGenerationOperation>::Slot(EAIMediaImageGenerationOperation::ImageToImage)
+                                .Text(FText::FromString(TEXT("Image")))
+                            ]
+                            + SVerticalBox::Slot()
+                            .AutoHeight()
+                            .Padding(0.f, 8.f, 0.f, 0.f)
+                            [
+                                SNew(SComboBox<TSharedPtr<EAIMediaImageGenerationModel>>)
+                                .OptionsSource(&ImageGenerationModelOptions)
+                                .OnSelectionChanged(this, &SAIMediaGraphNode::HandleImageGenerationModelSelectionChanged)
+                                .OnGenerateWidget_Lambda([this](TSharedPtr<EAIMediaImageGenerationModel> Item)
+                                {
+                                    FText ItemText = FText::FromString(TEXT("GPTimage2"));
+                                    if (Item.IsValid())
+                                    {
+                                        switch (*Item)
+                                        {
+                                        case EAIMediaImageGenerationModel::GPTimage2Pro:
+                                            ItemText = FText::FromString(TEXT("GPTimage2Pro"));
+                                            break;
+                                        case EAIMediaImageGenerationModel::BananaPro:
+                                            ItemText = FText::FromString(TEXT("bananaPro"));
+                                            break;
+                                        case EAIMediaImageGenerationModel::Banana2:
+                                            ItemText = FText::FromString(TEXT("banana2"));
+                                            break;
+                                        case EAIMediaImageGenerationModel::ProjectDefault:
+                                        default:
+                                            ItemText = FText::FromString(TEXT("GPTimage2"));
+                                            break;
+                                        }
+                                    }
+
+                                    return SNew(STextBlock).Text(ItemText);
+                                })
+                                [
+                                    SNew(STextBlock)
+                                    .Text(this, &SAIMediaGraphNode::GetImageGenerationModelLabel)
+                                ]
+                            ]
+                            + SVerticalBox::Slot()
+                            .AutoHeight()
+                            .Padding(0.f, 8.f, 0.f, 0.f)
+                            [
+                                SNew(SBox)
+                                .WidthOverride(340.f)
+                                .HeightOverride(140.f)
+                                [
+                                    SNew(SMultiLineEditableTextBox)
+                                    .Text(this, &SAIMediaGraphNode::GetImageGenerationPrompt)
+                                    .HintText(FText::FromString(TEXT("Prompt")))
+                                    .AutoWrapText(true)
+                                    .WrappingPolicy(ETextWrappingPolicy::AllowPerCharacterWrapping)
+                                    .AlwaysShowScrollbars(false)
+                                    .ClearKeyboardFocusOnCommit(false)
+                                    .OnTextChanged(this, &SAIMediaGraphNode::HandleImageGenerationPromptChanged)
+                                ]
+                            ]
+                            + SVerticalBox::Slot()
+                            .AutoHeight()
+                            .Padding(0.f, 8.f, 0.f, 0.f)
+                            [
+                                SNew(SBox)
+                                .Visibility(this, &SAIMediaGraphNode::GetImageGenerationReferencesVisibility)
+                                [
+                                    SNew(STextBlock)
+                                    .Text(this, &SAIMediaGraphNode::GetImageGenerationReferenceText)
+                                    .AutoWrapText(true)
+                                ]
+                            ]
+                            + SVerticalBox::Slot()
+                            .AutoHeight()
+                            .Padding(0.f, 8.f, 0.f, 0.f)
+                            [
+                                SNew(SBox)
+                                .HeightOverride(40.f)
+                                [
+                                    SNew(SHorizontalBox)
+                                        + SHorizontalBox::Slot()
+                                        .FillWidth(1.f)
+                                        .VAlign(VAlign_Center)
+                                        [
+                                            SNew(SComboBox<TSharedPtr<EAIMediaImageGenerationAspectRatio>>)
+                                            .OptionsSource(&ImageGenerationAspectRatioOptions)
+                                            .OnSelectionChanged(this, &SAIMediaGraphNode::HandleImageGenerationAspectRatioSelectionChanged)
+                                            .OnGenerateWidget_Lambda([this](TSharedPtr<EAIMediaImageGenerationAspectRatio> Item)
+                                            {
+                                                EAIMediaImageGenerationAspectRatio AspectRatio = EAIMediaImageGenerationAspectRatio::Square;
+                                                FText ItemText = FText::FromString(TEXT("1:1"));
+                                                if (Item.IsValid())
+                                                {
+                                                    AspectRatio = *Item;
+                                                    switch (*Item)
+                                                    {
+                                                    case EAIMediaImageGenerationAspectRatio::Landscape3x2:
+                                                        ItemText = FText::FromString(TEXT("3:2"));
+                                                        break;
+                                                    case EAIMediaImageGenerationAspectRatio::Portrait2x3:
+                                                        ItemText = FText::FromString(TEXT("2:3"));
+                                                        break;
+                                                    case EAIMediaImageGenerationAspectRatio::Landscape16x9:
+                                                        ItemText = FText::FromString(TEXT("16:9"));
+                                                        break;
+                                                    case EAIMediaImageGenerationAspectRatio::Portrait9x16:
+                                                        ItemText = FText::FromString(TEXT("9:16"));
+                                                        break;
+                                                    case EAIMediaImageGenerationAspectRatio::Landscape4x3:
+                                                        ItemText = FText::FromString(TEXT("4:3"));
+                                                        break;
+                                                    case EAIMediaImageGenerationAspectRatio::Portrait3x4:
+                                                        ItemText = FText::FromString(TEXT("3:4"));
+                                                        break;
+                                                    case EAIMediaImageGenerationAspectRatio::Ultrawide21x9:
+                                                        ItemText = FText::FromString(TEXT("21:9"));
+                                                        break;
+                                                    case EAIMediaImageGenerationAspectRatio::Custom:
+                                                        ItemText = FText::FromString(TEXT("Custom"));
+                                                        break;
+                                                    case EAIMediaImageGenerationAspectRatio::Square:
+                                                    default:
+                                                        ItemText = FText::FromString(TEXT("1:1"));
+                                                        break;
+                                                    }
+                                                }
+
+                                                return SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot()
+                                                    .AutoWidth()
+                                                    .VAlign(VAlign_Center)
+                                                    [
+                                                        SNew(STextBlock)
+                                                        .Text(ItemText)
+                                                    ]
+                                                    + SHorizontalBox::Slot()
+                                                    .FillWidth(1.f)
+                                                    [
+                                                        SNew(SSpacer)
+                                                    ]
+                                                    + SHorizontalBox::Slot()
+                                                    .AutoWidth()
+                                                    .VAlign(VAlign_Center)
+                                                    .Padding(10.f, 0.f, 6.f, 0.f)
+                                                    [
+                                                        SNew(SBox)
+                                                        .WidthOverride(40.f)
+                                                        .HeightOverride(32.f)
+                                                        .HAlign(HAlign_Center)
+                                                        .VAlign(VAlign_Center)
+                                                        [
+                                                            SNew(SBox)
+                                                            .WidthOverride_Lambda([this, AspectRatio]()
+                                                            {
+                                                                return GetImageGenerationAspectRatioPreviewSize(AspectRatio).X;
+                                                            })
+                                                            .HeightOverride_Lambda([this, AspectRatio]()
+                                                            {
+                                                                return GetImageGenerationAspectRatioPreviewSize(AspectRatio).Y;
+                                                            })
+                                                            [
+                                                                SNew(SBorder)
+                                                                .BorderImage(GetAspectRatioOutlineBrush())
+                                                                .Padding(0.f)
+                                                            ]
+                                                        ]
+                                                    ];
+                                            })
+                                            [
+                                                SNew(SHorizontalBox)
+                                                + SHorizontalBox::Slot()
+                                                .AutoWidth()
+                                                .VAlign(VAlign_Center)
+                                                [
+                                                    SNew(STextBlock)
+                                                    .Text(this, &SAIMediaGraphNode::GetImageGenerationAspectRatioLabel)
+                                                ]
+                                                + SHorizontalBox::Slot()
+                                                .FillWidth(1.f)
+                                                [
+                                                    SNew(SSpacer)
+                                                ]
+                                                + SHorizontalBox::Slot()
+                                                .AutoWidth()
+                                                .VAlign(VAlign_Center)
+                                                .Padding(10.f, 0.f, 6.f, 0.f)
+                                                [
+                                                    SNew(SBox)
+                                                    .WidthOverride(40.f)
+                                                    .HeightOverride(32.f)
+                                                    .HAlign(HAlign_Center)
+                                                    .VAlign(VAlign_Center)
+                                                    [
+                                                        SNew(SBox)
+                                                        .WidthOverride_Lambda([this]()
+                                                        {
+                                                            return GetImageGenerationAspectRatioPreviewSize(GetImageGenerationAspectRatio()).X;
+                                                        })
+                                                        .HeightOverride_Lambda([this]()
+                                                        {
+                                                            return GetImageGenerationAspectRatioPreviewSize(GetImageGenerationAspectRatio()).Y;
+                                                        })
+                                                        [
+                                                            SNew(SBorder)
+                                                            .BorderImage(GetAspectRatioOutlineBrush())
+                                                            .Padding(0.f)
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                        + SHorizontalBox::Slot()
+                                        .AutoWidth()
+                                        .Padding(8.f, 0.f, 0.f, 0.f)
+                                        .VAlign(VAlign_Center)
+                                        [
+                                            SNew(SBox)
+                                            .WidthOverride(108.f)
+                                            .HeightOverride(32.f)
+                                            .VAlign(VAlign_Center)
+                                            [
+                                                SNew(SNumericEntryBox<int32>)
+                                                .AllowSpin(false)
+                                                .MinValue(64)
+                                                .MinDesiredValueWidth(58.f)
+                                                .LabelVAlign(VAlign_Center)
+                                                .LabelPadding(FMargin(0.f, 0.f, 4.f, 0.f))
+                                                .Label()
+                                                [
+                                                    SNew(STextBlock)
+                                                    .Text(FText::FromString(TEXT("W")))
+                                                ]
+                                                .Value(this, &SAIMediaGraphNode::GetImageGenerationWidth)
+                                                .OnValueChanged(this, &SAIMediaGraphNode::HandleImageGenerationWidthChanged)
+                                                .OnValueCommitted(this, &SAIMediaGraphNode::HandleImageGenerationWidthCommitted)
+                                            ]
+                                        ]
+                                        + SHorizontalBox::Slot()
+                                        .AutoWidth()
+                                        .Padding(6.f, 0.f, 0.f, 0.f)
+                                        .VAlign(VAlign_Center)
+                                        [
+                                            SNew(SBox)
+                                            .WidthOverride(108.f)
+                                            .HeightOverride(32.f)
+                                            .VAlign(VAlign_Center)
+                                            [
+                                                SNew(SNumericEntryBox<int32>)
+                                                .AllowSpin(false)
+                                                .MinValue(64)
+                                                .MinDesiredValueWidth(58.f)
+                                                .LabelVAlign(VAlign_Center)
+                                                .LabelPadding(FMargin(0.f, 0.f, 4.f, 0.f))
+                                                .Label()
+                                                [
+                                                    SNew(STextBlock)
+                                                    .Text(FText::FromString(TEXT("H")))
+                                                ]
+                                                .Value(this, &SAIMediaGraphNode::GetImageGenerationHeight)
+                                                .OnValueChanged(this, &SAIMediaGraphNode::HandleImageGenerationHeightChanged)
+                                                .OnValueCommitted(this, &SAIMediaGraphNode::HandleImageGenerationHeightCommitted)
+                                            ]
+                                        ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                [
+                    SNew(SBox)
+                    .Visibility(this, &SAIMediaGraphNode::GetProgressVisibility)
+                    [
+                        SNew(SVerticalBox)
+                        + SVerticalBox::Slot()
+                        .AutoHeight()
+                        [
+                            SNew(SProgressBar)
+                            .Percent(this, &SAIMediaGraphNode::GetProgressValue)
+                        ]
+                        + SVerticalBox::Slot()
+                        .AutoHeight()
+                        .Padding(0.f, 4.f, 0.f, 0.f)
+                        [
+                            SNew(SHorizontalBox)
+                            + SHorizontalBox::Slot()
+                            .FillWidth(1.f)
+                            [
+                                SNew(STextBlock)
+                                .Text(this, &SAIMediaGraphNode::GetStatusText)
+                                .AutoWrapText(true)
+                            ]
+                            + SHorizontalBox::Slot()
+                            .AutoWidth()
+                            .Padding(8.f, 0.f, 0.f, 0.f)
+                            [
+                                SNew(STextBlock)
+                                .Text(this, &SAIMediaGraphNode::GetProgressText)
+                            ]
+                        ]
+                    ]
+                ]
             + SVerticalBox::Slot()
             .AutoHeight()
             .Padding(0.f, 4.f, 0.f, 0.f)
@@ -479,6 +978,118 @@ void SAIMediaGraphNode::UpdateGraphNode()
             .Padding(0.f, 4.f, 0.f, 0.f)
             [
                 SNew(SBox)
+                .Visibility(this, &SAIMediaGraphNode::GetSnapshotSelectorVisibility)
+                [
+                    SNew(SVerticalBox)
+                    + SVerticalBox::Slot()
+                    .AutoHeight()
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Snapshot Source")))
+                    ]
+                    + SVerticalBox::Slot()
+                    .AutoHeight()
+                    .Padding(0.f, 4.f, 0.f, 0.f)
+                    [
+                        SNew(SAIMediaPreviewViewport)
+                        .PreviewHeight(90.f)
+                        .ShowCaption(true)
+                        .ShowExpandButton(false)
+                        .ShowPlaybackControls(true)
+                        .PreviewKind(TAttribute<EAIMediaPreviewMediaKind>::CreateLambda([this]()
+                        {
+                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.Kind;
+                            }
+                            return EAIMediaPreviewMediaKind::None;
+                        }))
+                        .PreviewFilePath(TAttribute<FString>::CreateLambda([this]()
+                        {
+                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.FilePath;
+                            }
+                            return FString();
+                        }))
+                        .PreviewPosterFilePath(TAttribute<FString>::CreateLambda([this]()
+                        {
+                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.PosterFilePath;
+                            }
+                            return FString();
+                        }))
+                        .OutputPath(TAttribute<FString>::CreateLambda([this]()
+                        {
+                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.OutputPath;
+                            }
+                            return FString();
+                        }))
+                        .PreviewSequenceFiles(TAttribute<TArray<FString>>::CreateLambda([this]()
+                        {
+                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.SequenceFiles;
+                            }
+                            return TArray<FString>{};
+                        }))
+                        .PreviewFrameIndex(TAttribute<int32>::CreateLambda([this]()
+                        {
+                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                return FMath::Max(0, MediaNode->SnapshotFrameIndex);
+                            }
+                            return 0;
+                        }))
+                        .VideoFrameRate(TAttribute<double>::CreateLambda([this]()
+                        {
+                            return GetSnapshotSourceMetadataDouble(GetMediaIONode(), TEXT("frame_rate"));
+                        }))
+                        .VideoDurationSeconds(TAttribute<double>::CreateLambda([this]()
+                        {
+                            return GetSnapshotSourceMetadataDouble(GetMediaIONode(), TEXT("duration_seconds"));
+                        }))
+                        .PreviewUpdatedAt(TAttribute<FDateTime>::CreateLambda([this]()
+                        {
+                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.UpdatedAt;
+                            }
+                            return FDateTime::MinValue();
+                        }))
+                        .NodeId(TAttribute<FGuid>::CreateLambda([this]()
+                        {
+                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                return MediaNode->NodeGuid;
+                            }
+                            return FGuid();
+                        }))
+                        .OnPreviewFrameIndexChanged(FAIMediaOnPreviewFrameIndexChanged::CreateLambda([this](int32 NewFrameIndex)
+                        {
+                            if (UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                UpdateSnapshotFrameSelection(MediaNode, NewFrameIndex, false);
+                            }
+                        }))
+                        .OnPreviewFrameIndexCommitted(FAIMediaOnPreviewFrameIndexCommitted::CreateLambda([this](int32 NewFrameIndex)
+                        {
+                            if (UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            {
+                                UpdateSnapshotFrameSelection(MediaNode, NewFrameIndex, true);
+                            }
+                        }))
+                    ]
+                ]
+            ]
+            + SVerticalBox::Slot()
+            .AutoHeight()
+            .Padding(0.f, 4.f, 0.f, 0.f)
+            [
+                SNew(SBox)
                 .Visibility(this, &SAIMediaGraphNode::GetPreviewVisibility)
                 [
                     SNew(SVerticalBox)
@@ -593,6 +1204,7 @@ void SAIMediaGraphNode::UpdateGraphNode()
                     .WrapTextAt(240.f)
                 ]
             ]
+            ]
         ]
     ];
 
@@ -691,8 +1303,7 @@ EVisibility SAIMediaGraphNode::GetProgressVisibility() const
     }
 
     return Node->ProgressInfo.Status == EAIMediaNodeExecutionStatus::Queued ||
-           Node->ProgressInfo.Status == EAIMediaNodeExecutionStatus::Running ||
-           Node->ProgressInfo.Status == EAIMediaNodeExecutionStatus::Succeeded
+           Node->ProgressInfo.Status == EAIMediaNodeExecutionStatus::Running
                ? EVisibility::Visible
                : EVisibility::Collapsed;
 }
@@ -822,6 +1433,37 @@ EVisibility SAIMediaGraphNode::GetCompareVisibility() const
     return EVisibility::Visible;
 }
 
+EVisibility SAIMediaGraphNode::GetImageGenerationControlsVisibility() const
+{
+    return GetImageGenerationNode() ? EVisibility::Visible : EVisibility::Collapsed;
+}
+
+EVisibility SAIMediaGraphNode::GetImageGenerationReferencesVisibility() const
+{
+    const UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode();
+    if (!ImageGenerationNode || ImageGenerationNode->Operation != EAIMediaImageGenerationOperation::ImageToImage)
+    {
+        return EVisibility::Collapsed;
+    }
+
+    return GetImageGenerationReferenceText().IsEmpty()
+        ? EVisibility::Collapsed
+        : EVisibility::Visible;
+}
+
+EVisibility SAIMediaGraphNode::GetSnapshotSelectorVisibility() const
+{
+    const UAIMediaMediaIONode* MediaNode = GetMediaIONode();
+    if (!MediaNode || MediaNode->Operation != EAIMediaMediaIOOperation::SnapshotFrame)
+    {
+        return EVisibility::Collapsed;
+    }
+
+    return GetSnapshotSourcePreviewData(MediaNode).PreviewData.HasAnyData()
+        ? EVisibility::Visible
+        : EVisibility::Collapsed;
+}
+
 EVisibility SAIMediaGraphNode::GetRunButtonVisibility() const
 {
     if (const UAIMediaGraphNode* Node = GetAIMediaNode())
@@ -838,6 +1480,369 @@ EVisibility SAIMediaGraphNode::GetRealtimeIndicatorVisibility() const
         return Node->IsRealtimeNode() ? EVisibility::Visible : EVisibility::Collapsed;
     }
     return EVisibility::Collapsed;
+}
+
+FOptionalSize SAIMediaGraphNode::GetNodeMinDesiredWidth() const
+{
+    return GetImageGenerationNode()
+        ? FOptionalSize(380.f)
+        : FOptionalSize();
+}
+
+FOptionalSize SAIMediaGraphNode::GetNodeWidthOverride() const
+{
+    return GetImageGenerationNode()
+        ? FOptionalSize(392.f)
+        : FOptionalSize();
+}
+
+EAIMediaImageGenerationOperation SAIMediaGraphNode::GetImageGenerationOperation() const
+{
+    if (const UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode())
+    {
+        return ImageGenerationNode->Operation;
+    }
+
+    return EAIMediaImageGenerationOperation::TextToImage;
+}
+
+void SAIMediaGraphNode::HandleImageGenerationOperationChanged(EAIMediaImageGenerationOperation NewOperation)
+{
+    UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode();
+    if (!ImageGenerationNode || ImageGenerationNode->Operation == NewOperation)
+    {
+        return;
+    }
+
+    ImageGenerationNode->Modify();
+    if (UAIMediaWorkflowAsset* WorkflowAsset = ImageGenerationNode->GetTypedOuter<UAIMediaWorkflowAsset>())
+    {
+        WorkflowAsset->Modify();
+    }
+
+    ImageGenerationNode->Operation = NewOperation;
+    MarkNodeConfigurationDirty(ImageGenerationNode);
+    NotifyNodeConfigurationChanged(ImageGenerationNode);
+}
+
+FText SAIMediaGraphNode::GetImageGenerationPrompt() const
+{
+    if (const UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode())
+    {
+        return FText::FromString(ImageGenerationNode->Prompt);
+    }
+
+    return FText::GetEmpty();
+}
+
+EAIMediaImageGenerationModel SAIMediaGraphNode::GetImageGenerationModel() const
+{
+    if (const UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode())
+    {
+        return ImageGenerationNode->Model;
+    }
+
+    return EAIMediaImageGenerationModel::ProjectDefault;
+}
+
+FText SAIMediaGraphNode::GetImageGenerationModelLabel() const
+{
+    switch (GetImageGenerationModel())
+    {
+    case EAIMediaImageGenerationModel::GPTimage2Pro:
+        return FText::FromString(TEXT("GPTimage2Pro"));
+    case EAIMediaImageGenerationModel::BananaPro:
+        return FText::FromString(TEXT("bananaPro"));
+    case EAIMediaImageGenerationModel::Banana2:
+        return FText::FromString(TEXT("banana2"));
+    case EAIMediaImageGenerationModel::ProjectDefault:
+    default:
+        return FText::FromString(TEXT("GPTimage2"));
+    }
+}
+
+void SAIMediaGraphNode::HandleImageGenerationModelSelectionChanged(TSharedPtr<EAIMediaImageGenerationModel> NewSelection, ESelectInfo::Type)
+{
+    if (NewSelection.IsValid())
+    {
+        HandleImageGenerationModelChanged(*NewSelection);
+    }
+}
+
+void SAIMediaGraphNode::HandleImageGenerationModelChanged(EAIMediaImageGenerationModel NewModel)
+{
+    UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode();
+    if (!ImageGenerationNode || ImageGenerationNode->Model == NewModel)
+    {
+        return;
+    }
+
+    ImageGenerationNode->Modify();
+    if (UAIMediaWorkflowAsset* WorkflowAsset = ImageGenerationNode->GetTypedOuter<UAIMediaWorkflowAsset>())
+    {
+        WorkflowAsset->Modify();
+    }
+
+    ImageGenerationNode->Model = NewModel;
+    MarkNodeConfigurationDirty(ImageGenerationNode);
+    NotifyNodeConfigurationChanged(ImageGenerationNode);
+}
+
+void SAIMediaGraphNode::HandleImageGenerationPromptChanged(const FText& NewText)
+{
+    UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode();
+    if (!ImageGenerationNode)
+    {
+        return;
+    }
+
+    const FString NewPrompt = NewText.ToString();
+    if (ImageGenerationNode->Prompt == NewPrompt)
+    {
+        return;
+    }
+
+    ImageGenerationNode->Prompt = NewPrompt;
+    MarkNodeConfigurationDirty(ImageGenerationNode);
+}
+
+EAIMediaImageGenerationAspectRatio SAIMediaGraphNode::GetImageGenerationAspectRatio() const
+{
+    if (const UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode())
+    {
+        return ImageGenerationNode->AspectRatio;
+    }
+
+    return EAIMediaImageGenerationAspectRatio::Square;
+}
+
+FText SAIMediaGraphNode::GetImageGenerationAspectRatioLabel() const
+{
+    switch (GetImageGenerationAspectRatio())
+    {
+    case EAIMediaImageGenerationAspectRatio::Landscape3x2:
+        return FText::FromString(TEXT("3:2"));
+    case EAIMediaImageGenerationAspectRatio::Portrait2x3:
+        return FText::FromString(TEXT("2:3"));
+    case EAIMediaImageGenerationAspectRatio::Landscape16x9:
+        return FText::FromString(TEXT("16:9"));
+    case EAIMediaImageGenerationAspectRatio::Portrait9x16:
+        return FText::FromString(TEXT("9:16"));
+    case EAIMediaImageGenerationAspectRatio::Landscape4x3:
+        return FText::FromString(TEXT("4:3"));
+    case EAIMediaImageGenerationAspectRatio::Portrait3x4:
+        return FText::FromString(TEXT("3:4"));
+    case EAIMediaImageGenerationAspectRatio::Ultrawide21x9:
+        return FText::FromString(TEXT("21:9"));
+    case EAIMediaImageGenerationAspectRatio::Custom:
+        return FText::FromString(TEXT("Custom"));
+    case EAIMediaImageGenerationAspectRatio::Square:
+    default:
+        return FText::FromString(TEXT("1:1"));
+    }
+}
+
+FVector2D SAIMediaGraphNode::GetImageGenerationAspectRatioPreviewSize(EAIMediaImageGenerationAspectRatio AspectRatio) const
+{
+    switch (AspectRatio)
+    {
+    case EAIMediaImageGenerationAspectRatio::Landscape3x2:
+        return FVector2D(30.f, 20.f);
+    case EAIMediaImageGenerationAspectRatio::Portrait2x3:
+        return FVector2D(18.f, 27.f);
+    case EAIMediaImageGenerationAspectRatio::Landscape16x9:
+        return FVector2D(32.f, 18.f);
+    case EAIMediaImageGenerationAspectRatio::Portrait9x16:
+        return FVector2D(18.f, 32.f);
+    case EAIMediaImageGenerationAspectRatio::Landscape4x3:
+        return FVector2D(28.f, 21.f);
+    case EAIMediaImageGenerationAspectRatio::Portrait3x4:
+        return FVector2D(21.f, 28.f);
+    case EAIMediaImageGenerationAspectRatio::Ultrawide21x9:
+        return FVector2D(34.f, 15.f);
+    case EAIMediaImageGenerationAspectRatio::Custom:
+        return FVector2D(22.f, 22.f);
+    case EAIMediaImageGenerationAspectRatio::Square:
+    default:
+        return FVector2D(22.f, 22.f);
+    }
+}
+
+void SAIMediaGraphNode::HandleImageGenerationAspectRatioSelectionChanged(TSharedPtr<EAIMediaImageGenerationAspectRatio> NewSelection, ESelectInfo::Type)
+{
+    if (NewSelection.IsValid())
+    {
+        HandleImageGenerationAspectRatioChanged(*NewSelection);
+    }
+}
+
+void SAIMediaGraphNode::HandleImageGenerationAspectRatioChanged(EAIMediaImageGenerationAspectRatio NewAspectRatio)
+{
+    UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode();
+    if (!ImageGenerationNode || ImageGenerationNode->AspectRatio == NewAspectRatio)
+    {
+        return;
+    }
+
+    ImageGenerationNode->Modify();
+    if (UAIMediaWorkflowAsset* WorkflowAsset = ImageGenerationNode->GetTypedOuter<UAIMediaWorkflowAsset>())
+    {
+        WorkflowAsset->Modify();
+    }
+
+    ImageGenerationNode->AspectRatio = NewAspectRatio;
+    if (NewAspectRatio != EAIMediaImageGenerationAspectRatio::Custom)
+    {
+        ImageGenerationNode->OutputResolution = UAIMediaImageGenerationNode::GetDefaultResolutionForAspectRatio(NewAspectRatio);
+    }
+
+    MarkNodeConfigurationDirty(ImageGenerationNode);
+    NotifyNodeConfigurationChanged(ImageGenerationNode);
+}
+
+TOptional<int32> SAIMediaGraphNode::GetImageGenerationWidth() const
+{
+    if (const UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode())
+    {
+        return ImageGenerationNode->OutputResolution.X;
+    }
+
+    return TOptional<int32>();
+}
+
+TOptional<int32> SAIMediaGraphNode::GetImageGenerationHeight() const
+{
+    if (const UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode())
+    {
+        return ImageGenerationNode->OutputResolution.Y;
+    }
+
+    return TOptional<int32>();
+}
+
+void SAIMediaGraphNode::HandleImageGenerationWidthChanged(int32 NewValue)
+{
+    UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode();
+    if (!ImageGenerationNode)
+    {
+        return;
+    }
+
+    const int32 ClampedValue = FMath::Max(64, NewValue);
+    if (ImageGenerationNode->OutputResolution.X == ClampedValue
+        && ImageGenerationNode->AspectRatio == EAIMediaImageGenerationAspectRatio::Custom)
+    {
+        return;
+    }
+
+    ImageGenerationNode->OutputResolution.X = ClampedValue;
+    ImageGenerationNode->AspectRatio = EAIMediaImageGenerationAspectRatio::Custom;
+    MarkNodeConfigurationDirty(ImageGenerationNode);
+}
+
+void SAIMediaGraphNode::HandleImageGenerationWidthCommitted(int32 NewValue, ETextCommit::Type)
+{
+    HandleImageGenerationWidthChanged(NewValue);
+    if (UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode())
+    {
+        ImageGenerationNode->Modify();
+        if (UAIMediaWorkflowAsset* WorkflowAsset = ImageGenerationNode->GetTypedOuter<UAIMediaWorkflowAsset>())
+        {
+            WorkflowAsset->Modify();
+        }
+
+        NotifyNodeConfigurationChanged(ImageGenerationNode);
+    }
+}
+
+void SAIMediaGraphNode::HandleImageGenerationHeightChanged(int32 NewValue)
+{
+    UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode();
+    if (!ImageGenerationNode)
+    {
+        return;
+    }
+
+    const int32 ClampedValue = FMath::Max(64, NewValue);
+    if (ImageGenerationNode->OutputResolution.Y == ClampedValue
+        && ImageGenerationNode->AspectRatio == EAIMediaImageGenerationAspectRatio::Custom)
+    {
+        return;
+    }
+
+    ImageGenerationNode->OutputResolution.Y = ClampedValue;
+    ImageGenerationNode->AspectRatio = EAIMediaImageGenerationAspectRatio::Custom;
+    MarkNodeConfigurationDirty(ImageGenerationNode);
+}
+
+void SAIMediaGraphNode::HandleImageGenerationHeightCommitted(int32 NewValue, ETextCommit::Type)
+{
+    HandleImageGenerationHeightChanged(NewValue);
+    if (UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode())
+    {
+        ImageGenerationNode->Modify();
+        if (UAIMediaWorkflowAsset* WorkflowAsset = ImageGenerationNode->GetTypedOuter<UAIMediaWorkflowAsset>())
+        {
+            WorkflowAsset->Modify();
+        }
+
+        NotifyNodeConfigurationChanged(ImageGenerationNode);
+    }
+}
+
+FText SAIMediaGraphNode::GetImageGenerationReferenceText() const
+{
+    const UAIMediaImageGenerationNode* ImageGenerationNode = GetImageGenerationNode();
+    if (!ImageGenerationNode)
+    {
+        return FText::GetEmpty();
+    }
+
+    TArray<FString> ReferenceLines;
+    TSet<FGuid> AddedNodeIds;
+    int32 ReferenceIndex = 0;
+
+    for (const UEdGraphPin* Pin : ImageGenerationNode->Pins)
+    {
+        if (!Pin || Pin->Direction != EGPD_Input || Pin->PinName != TEXT("Source"))
+        {
+            continue;
+        }
+
+        for (const UEdGraphPin* LinkedPin : Pin->LinkedTo)
+        {
+            const UAIMediaGraphNode* SourceNode = LinkedPin ? Cast<UAIMediaGraphNode>(LinkedPin->GetOwningNode()) : nullptr;
+            if (!SourceNode || AddedNodeIds.Contains(SourceNode->NodeGuid))
+            {
+                continue;
+            }
+
+            AddedNodeIds.Add(SourceNode->NodeGuid);
+            ++ReferenceIndex;
+
+            const FAIMediaResolvedPreviewData PreviewData = GetNodePreviewData(SourceNode);
+            FString DisplayLabel;
+            if (!PreviewData.FilePath.IsEmpty())
+            {
+                DisplayLabel = FPaths::GetCleanFilename(PreviewData.FilePath);
+            }
+            else if (PreviewData.SequenceFiles.Num() > 0)
+            {
+                DisplayLabel = FPaths::GetCleanFilename(PreviewData.SequenceFiles[0]);
+            }
+
+            if (DisplayLabel.IsEmpty())
+            {
+                DisplayLabel = SourceNode->GetNodeTitle(ENodeTitleType::ListView).ToString();
+            }
+
+            ReferenceLines.Add(FString::Printf(TEXT("@%d %s"), ReferenceIndex, DisplayLabel.IsEmpty() ? TEXT("Input") : *DisplayLabel));
+        }
+    }
+
+    return ReferenceLines.IsEmpty()
+        ? FText::GetEmpty()
+        : FText::FromString(FString::Join(ReferenceLines, TEXT("\n")));
 }
 
 FReply SAIMediaGraphNode::HandleRunNodeClicked() const
@@ -866,6 +1871,16 @@ FReply SAIMediaGraphNode::HandleRunNodeClicked() const
 UAIMediaGraphNode* SAIMediaGraphNode::GetAIMediaNode() const
 {
     return Cast<UAIMediaGraphNode>(GraphNode);
+}
+
+UAIMediaImageGenerationNode* SAIMediaGraphNode::GetImageGenerationNode() const
+{
+    return Cast<UAIMediaImageGenerationNode>(GraphNode);
+}
+
+UAIMediaMediaIONode* SAIMediaGraphNode::GetMediaIONode() const
+{
+    return Cast<UAIMediaMediaIONode>(GraphNode);
 }
 
 UAIMediaUtilityNode* SAIMediaGraphNode::GetUtilityNode() const

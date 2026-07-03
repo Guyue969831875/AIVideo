@@ -1,8 +1,12 @@
-﻿#include "AIMediaEditorSubsystem.h"
+﻿#if WITH_DEV_AUTOMATION_TESTS
+
+#include "AIMediaEditorSubsystem.h"
 
 #include "AIMediaGraph.h"
 #include "AIMediaComfyNode.h"
+#include "AIMediaEditorSettings.h"
 #include "AIMediaGraphSchema.h"
+#include "AIMediaImageGenerationNode.h"
 #include "AIMediaMediaIONode.h"
 #include "AIMediaPreviewResolver.h"
 #include "AIMediaRenderNode.h"
@@ -28,6 +32,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaEditorSubsystemAutomationTest, "AIMedia
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaCompareViewportAutomationTest, "AIMedia.Editor.CompareViewport.PlayAndExpand", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaGraphSchemaAutomationTest, "AIMedia.Editor.GraphSchema.CommonNodes", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaRenderRefreshAutomationTest, "AIMedia.Editor.Render.RefreshesRealtimeNodes", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaRenderSequenceAutomationTest, "AIMedia.Editor.Render.SequenceCompletes", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaMediaIOEncodeDecodeAutomationTest, "AIMedia.Editor.MediaIO.EncodeDecodeCompletes", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaPreviewResolverAutomationTest, "AIMedia.Editor.PreviewResolver.RealtimeChain", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAIMediaRealtimeDisconnectCleanupAutomationTest, "AIMedia.Editor.RealtimeNodes.CleanupOnDisconnect", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -107,6 +113,19 @@ namespace
         return FFileHelper::SaveArrayToFile(CompressedBytes, *FilePath);
     }
 
+    FString GetAutomationTestDirectory(const TCHAR* DirectoryName)
+    {
+        const FString DirectoryPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Automation") / DirectoryName);
+        IFileManager::Get().MakeDirectory(*DirectoryPath, true);
+        return DirectoryPath;
+    }
+
+    void PrepareEmptyDirectory(const FString& DirectoryPath)
+    {
+        IFileManager::Get().DeleteDirectory(*DirectoryPath, false, true);
+        IFileManager::Get().MakeDirectory(*DirectoryPath, true);
+    }
+
     struct FAIMediaRenderRefreshTestContext
     {
         FAutomationTestBase* Test = nullptr;
@@ -116,6 +135,34 @@ namespace
         TObjectPtr<UAIMediaUtilityNode> PreviewNode = nullptr;
         TObjectPtr<UAIMediaUtilityNode> CompareNode = nullptr;
         TObjectPtr<UAIMediaUtilityNode> OrphanPreviewNode = nullptr;
+        double StartSeconds = 0.0;
+        double TimeoutSeconds = 90.0;
+    };
+
+    struct FAIMediaRenderSequenceTestContext
+    {
+        FAutomationTestBase* Test = nullptr;
+        TWeakObjectPtr<UAIMediaEditorSubsystem> Subsystem;
+        TObjectPtr<UAIMediaWorkflowAsset> Workflow = nullptr;
+        TObjectPtr<UAIMediaRenderSequenceNode> RenderNode = nullptr;
+        double StartSeconds = 0.0;
+        double TimeoutSeconds = 120.0;
+    };
+
+    struct FAIMediaMediaIOEncodeDecodeTestContext
+    {
+        FAutomationTestBase* Test = nullptr;
+        TWeakObjectPtr<UAIMediaEditorSubsystem> Subsystem;
+        TObjectPtr<UAIMediaWorkflowAsset> Workflow = nullptr;
+        TObjectPtr<UAIMediaMediaIONode> ImportSequenceNode = nullptr;
+        TObjectPtr<UAIMediaMediaIONode> EncodeNode = nullptr;
+        TObjectPtr<UAIMediaMediaIONode> DecodeNode = nullptr;
+        TObjectPtr<UAIMediaMediaIONode> EncodedPreviewNode = nullptr;
+        TObjectPtr<UAIMediaUtilityNode> DecodedPreviewNode = nullptr;
+        FString SourceSequenceDirectory;
+        FString EncodedOutputDirectory;
+        FString DecodedOutputDirectory;
+        int32 ExpectedFrameCount = 0;
         double StartSeconds = 0.0;
         double TimeoutSeconds = 90.0;
     };
@@ -258,6 +305,309 @@ bool FAIMediaAssertRenderRefreshCommand::Update()
     return true;
 }
 
+DEFINE_LATENT_AUTOMATION_COMMAND_ONE_PARAMETER(FAIMediaStartRenderSequenceCommand, TSharedPtr<FAIMediaRenderSequenceTestContext>, Context);
+bool FAIMediaStartRenderSequenceCommand::Update()
+{
+    if (!Context.IsValid() || !Context->Test || !GEditor)
+    {
+        return true;
+    }
+
+    UAIMediaEditorSubsystem* Subsystem = GEditor->GetEditorSubsystem<UAIMediaEditorSubsystem>();
+    Context->Test->TestNotNull(TEXT("Editor subsystem exists for render sequence test"), Subsystem);
+    if (!Subsystem)
+    {
+        return true;
+    }
+
+    Context->Subsystem = Subsystem;
+    Context->Workflow = NewObject<UAIMediaWorkflowAsset>(GetTransientPackage(), NAME_None, RF_Transactional);
+    Context->Workflow->AddToRoot();
+    Context->Workflow->Graph = NewObject<UAIMediaGraph>(Context->Workflow, NAME_None, RF_Transactional);
+
+    Context->RenderNode = AddWorkflowNode<UAIMediaRenderSequenceNode>(Context->Workflow, 0, 0);
+    Context->RenderNode->RenderSettings.TargetLevel = TSoftObjectPtr<UWorld>(FSoftObjectPath(TEXT("/Game/AIMediaTests/NewWorld.NewWorld")));
+    Context->RenderNode->RenderSettings.TargetSequence = TSoftObjectPtr<ULevelSequence>(FSoftObjectPath(TEXT("/Game/AIMediaTests/LS_AIMediaRenderTestA.LS_AIMediaRenderTestA")));
+    Context->RenderNode->RenderSettings.RenderPreset.Reset();
+    Context->RenderNode->RenderSettings.OutputMode = EAIMediaRenderOutputMode::FrameSequence;
+    Context->RenderNode->RenderSettings.OutputFormat = EAIMediaImageFormat::PNG;
+    Context->RenderNode->RenderSettings.bOverrideResolution = true;
+    Context->RenderNode->RenderSettings.OutputResolution = FIntPoint(320, 180);
+    Context->RenderNode->RenderSettings.bOverrideFrameRange = true;
+    Context->RenderNode->RenderSettings.CustomStartFrame = 0;
+    Context->RenderNode->RenderSettings.CustomEndFrame = 3;
+    Context->RenderNode->RenderSettings.FileNameFormat = TEXT("{sequence_name}/{frame_number}");
+
+    Context->StartSeconds = FPlatformTime::Seconds();
+    Subsystem->ExecuteNodeOnly(Context->Workflow, Context->RenderNode);
+    return true;
+}
+
+DEFINE_LATENT_AUTOMATION_COMMAND_ONE_PARAMETER(FAIMediaWaitForRenderSequenceWorkflowCommand, TSharedPtr<FAIMediaRenderSequenceTestContext>, Context);
+bool FAIMediaWaitForRenderSequenceWorkflowCommand::Update()
+{
+    if (!Context.IsValid() || !Context->Test)
+    {
+        return true;
+    }
+
+    UAIMediaEditorSubsystem* Subsystem = Context->Subsystem.Get();
+    if (!Subsystem || !Context->Workflow)
+    {
+        Context->Test->AddError(TEXT("Render sequence test lost subsystem or workflow context."));
+        return true;
+    }
+
+    if (!Subsystem->IsWorkflowRunning(Context->Workflow))
+    {
+        return true;
+    }
+
+    if ((FPlatformTime::Seconds() - Context->StartSeconds) > Context->TimeoutSeconds)
+    {
+        Context->Test->AddError(TEXT("Timed out waiting for MRQ render sequence workflow to finish."));
+        return true;
+    }
+
+    return false;
+}
+
+DEFINE_LATENT_AUTOMATION_COMMAND_ONE_PARAMETER(FAIMediaAssertRenderSequenceCommand, TSharedPtr<FAIMediaRenderSequenceTestContext>, Context);
+bool FAIMediaAssertRenderSequenceCommand::Update()
+{
+    if (!Context.IsValid() || !Context->Test)
+    {
+        return true;
+    }
+
+    Context->Test->TestNotNull(TEXT("Render sequence node exists after workflow run"), Context->RenderNode.Get());
+    if (!Context->RenderNode || !Context->Workflow)
+    {
+        return true;
+    }
+
+    const FAIMediaNodeOutputSnapshot* RenderSnapshot = Context->Workflow->FindNodeOutputSnapshot(Context->RenderNode->NodeGuid);
+    Context->Test->TestNotNull(TEXT("Render sequence node persisted an offline snapshot"), RenderSnapshot);
+    Context->Test->TestTrue(TEXT("Render sequence node succeeded"), Context->RenderNode->ProgressInfo.Status == EAIMediaNodeExecutionStatus::Succeeded);
+    Context->Test->TestEqual(TEXT("Render sequence preview kind is frame sequence"), Context->RenderNode->ProgressInfo.PreviewKind, EAIMediaPreviewMediaKind::FrameSequence);
+    Context->Test->TestTrue(TEXT("Render sequence node produced multiple preview files"), Context->RenderNode->ProgressInfo.PreviewSequenceFiles.Num() > 1);
+
+    if (RenderSnapshot)
+    {
+        Context->Test->TestEqual(TEXT("Render snapshot data type is frame sequence"), RenderSnapshot->DataType, EAIMediaDataType::FrameSequence);
+        Context->Test->TestEqual(TEXT("Render snapshot preview kind is frame sequence"), RenderSnapshot->PreviewKind, EAIMediaPreviewMediaKind::FrameSequence);
+        Context->Test->TestTrue(TEXT("Render snapshot resolved multiple files"), RenderSnapshot->ResolvedFiles.Num() > 1);
+
+        const FString FirstFrame = RenderSnapshot->ResolvedFiles.Num() > 0 ? RenderSnapshot->ResolvedFiles[0] : FString();
+        const FString LastFrame = RenderSnapshot->ResolvedFiles.Num() > 0 ? RenderSnapshot->ResolvedFiles.Last() : FString();
+        Context->Test->TestTrue(TEXT("Render sequence first frame exists"), !FirstFrame.IsEmpty() && FPaths::FileExists(FirstFrame));
+        Context->Test->TestTrue(TEXT("Render sequence last frame exists"), !LastFrame.IsEmpty() && FPaths::FileExists(LastFrame));
+    }
+
+    if (Context->Workflow)
+    {
+        Context->Workflow->RemoveFromRoot();
+    }
+
+    return true;
+}
+
+DEFINE_LATENT_AUTOMATION_COMMAND_ONE_PARAMETER(FAIMediaStartMediaIOEncodeDecodeCommand, TSharedPtr<FAIMediaMediaIOEncodeDecodeTestContext>, Context);
+bool FAIMediaStartMediaIOEncodeDecodeCommand::Update()
+{
+    if (!Context.IsValid() || !Context->Test || !GEditor)
+    {
+        return true;
+    }
+
+    UAIMediaEditorSubsystem* Subsystem = GEditor->GetEditorSubsystem<UAIMediaEditorSubsystem>();
+    Context->Test->TestNotNull(TEXT("Editor subsystem exists for media IO encode/decode test"), Subsystem);
+    if (!Subsystem)
+    {
+        return true;
+    }
+
+    Context->Subsystem = Subsystem;
+
+    const FString TempRoot = GetAutomationTestDirectory(TEXT("AIMediaMediaIOEncodeDecode"));
+    Context->SourceSequenceDirectory = TempRoot / TEXT("Source");
+    Context->EncodedOutputDirectory = TempRoot / TEXT("Encoded");
+    Context->DecodedOutputDirectory = TempRoot / TEXT("Decoded");
+    PrepareEmptyDirectory(Context->SourceSequenceDirectory);
+    PrepareEmptyDirectory(Context->EncodedOutputDirectory);
+    PrepareEmptyDirectory(Context->DecodedOutputDirectory);
+
+    const TArray<TPair<FString, FColor>> SourceFrames =
+    {
+        { Context->SourceSequenceDirectory / TEXT("0001.png"), FColor::Red },
+        { Context->SourceSequenceDirectory / TEXT("0002.png"), FColor::Green },
+        { Context->SourceSequenceDirectory / TEXT("0003.png"), FColor::Blue }
+    };
+
+    for (const TPair<FString, FColor>& SourceFrame : SourceFrames)
+    {
+        Context->Test->TestTrue(FString::Printf(TEXT("Create source frame %s"), *FPaths::GetCleanFilename(SourceFrame.Key)), SavePngFile(SourceFrame.Key, 64, 64, SourceFrame.Value));
+    }
+    Context->ExpectedFrameCount = SourceFrames.Num();
+
+    Context->Workflow = NewObject<UAIMediaWorkflowAsset>(GetTransientPackage(), NAME_None, RF_Transactional);
+    Context->Workflow->AddToRoot();
+    Context->Workflow->Graph = NewObject<UAIMediaGraph>(Context->Workflow, NAME_None, RF_Transactional);
+
+    Context->ImportSequenceNode = AddWorkflowNode<UAIMediaMediaIONode>(Context->Workflow, 0, 0);
+    Context->ImportSequenceNode->Operation = EAIMediaMediaIOOperation::ImportSequence;
+    Context->ImportSequenceNode->Pins.Reset();
+    Context->ImportSequenceNode->SourceDirectory.Path = Context->SourceSequenceDirectory;
+    Context->ImportSequenceNode->SequenceWildcard = TEXT("*.png");
+    Context->ImportSequenceNode->AllocateDefaultPins();
+
+    Context->EncodeNode = AddWorkflowNode<UAIMediaMediaIONode>(Context->Workflow, 240, 0);
+    Context->EncodeNode->Operation = EAIMediaMediaIOOperation::EncodeVideo;
+    Context->EncodeNode->Pins.Reset();
+    Context->EncodeNode->TargetDirectory.Path = Context->EncodedOutputDirectory;
+    Context->EncodeNode->OutputFileName = TEXT("roundtrip");
+    Context->EncodeNode->VideoEncodeSettings.ContainerFormat = EAIMediaVideoContainerFormat::MP4;
+    Context->EncodeNode->VideoEncodeSettings.VideoCodec = EAIMediaVideoCodec::H264;
+    Context->EncodeNode->VideoEncodeSettings.FrameRate = 24;
+    Context->EncodeNode->AllocateDefaultPins();
+
+    Context->DecodeNode = AddWorkflowNode<UAIMediaMediaIONode>(Context->Workflow, 480, 0);
+    Context->DecodeNode->Operation = EAIMediaMediaIOOperation::DecodeVideo;
+    Context->DecodeNode->Pins.Reset();
+    Context->DecodeNode->TargetDirectory.Path = Context->DecodedOutputDirectory;
+    Context->DecodeNode->OutputFileName = TEXT("frames");
+    Context->DecodeNode->AllocateDefaultPins();
+
+    Context->EncodedPreviewNode = AddWorkflowNode<UAIMediaMediaIONode>(Context->Workflow, 240, 180);
+    Context->EncodedPreviewNode->Operation = EAIMediaMediaIOOperation::PreviewMedia;
+    Context->EncodedPreviewNode->Pins.Reset();
+    Context->EncodedPreviewNode->AllocateDefaultPins();
+
+    Context->DecodedPreviewNode = AddWorkflowNode<UAIMediaUtilityNode>(Context->Workflow, 480, 180);
+    Context->DecodedPreviewNode->Operation = EAIMediaUtilityOperation::Preview;
+    Context->DecodedPreviewNode->Pins.Reset();
+    Context->DecodedPreviewNode->AllocateDefaultPins();
+
+    Context->Test->TestTrue(TEXT("Connect import sequence to encode video"), ConnectPinsByName(Context->ImportSequenceNode, TEXT("Frames"), Context->EncodeNode, TEXT("Frames")));
+    Context->Test->TestTrue(TEXT("Connect encode video to decode video"), ConnectPinsByName(Context->EncodeNode, TEXT("Video"), Context->DecodeNode, TEXT("Video")));
+    Context->Test->TestTrue(TEXT("Connect encode video to encoded preview"), ConnectPinsByName(Context->EncodeNode, TEXT("Video"), Context->EncodedPreviewNode, TEXT("Source")));
+    Context->Test->TestTrue(TEXT("Connect decode video to decoded preview"), ConnectPinsByName(Context->DecodeNode, TEXT("Frames"), Context->DecodedPreviewNode, TEXT("Source")));
+
+    Context->StartSeconds = FPlatformTime::Seconds();
+    Subsystem->ExecuteNode(Context->Workflow, Context->DecodeNode);
+    return true;
+}
+
+DEFINE_LATENT_AUTOMATION_COMMAND_ONE_PARAMETER(FAIMediaWaitForMediaIOEncodeDecodeCommand, TSharedPtr<FAIMediaMediaIOEncodeDecodeTestContext>, Context);
+bool FAIMediaWaitForMediaIOEncodeDecodeCommand::Update()
+{
+    if (!Context.IsValid() || !Context->Test)
+    {
+        return true;
+    }
+
+    UAIMediaEditorSubsystem* Subsystem = Context->Subsystem.Get();
+    if (!Subsystem || !Context->Workflow)
+    {
+        Context->Test->AddError(TEXT("Media IO encode/decode test lost subsystem or workflow context."));
+        return true;
+    }
+
+    if (!Subsystem->IsWorkflowRunning(Context->Workflow))
+    {
+        return true;
+    }
+
+    if ((FPlatformTime::Seconds() - Context->StartSeconds) > Context->TimeoutSeconds)
+    {
+        Context->Test->AddError(TEXT("Timed out waiting for media IO encode/decode workflow to finish."));
+        return true;
+    }
+
+    return false;
+}
+
+DEFINE_LATENT_AUTOMATION_COMMAND_ONE_PARAMETER(FAIMediaAssertMediaIOEncodeDecodeCommand, TSharedPtr<FAIMediaMediaIOEncodeDecodeTestContext>, Context);
+bool FAIMediaAssertMediaIOEncodeDecodeCommand::Update()
+{
+    if (!Context.IsValid() || !Context->Test)
+    {
+        return true;
+    }
+
+    Context->Test->TestNotNull(TEXT("Import sequence node exists"), Context->ImportSequenceNode.Get());
+    Context->Test->TestNotNull(TEXT("Encode node exists"), Context->EncodeNode.Get());
+    Context->Test->TestNotNull(TEXT("Decode node exists"), Context->DecodeNode.Get());
+    Context->Test->TestNotNull(TEXT("Encoded preview node exists"), Context->EncodedPreviewNode.Get());
+    Context->Test->TestNotNull(TEXT("Decoded preview node exists"), Context->DecodedPreviewNode.Get());
+    if (!Context->Workflow || !Context->EncodeNode || !Context->DecodeNode || !Context->EncodedPreviewNode || !Context->DecodedPreviewNode)
+    {
+        return true;
+    }
+
+    const FAIMediaNodeOutputSnapshot* EncodeSnapshot = Context->Workflow->FindNodeOutputSnapshot(Context->EncodeNode->NodeGuid);
+    const FAIMediaNodeOutputSnapshot* DecodeSnapshot = Context->Workflow->FindNodeOutputSnapshot(Context->DecodeNode->NodeGuid);
+    Context->Test->TestNotNull(TEXT("Encode node persisted an offline snapshot"), EncodeSnapshot);
+    Context->Test->TestNotNull(TEXT("Decode node persisted an offline snapshot"), DecodeSnapshot);
+
+    Context->Test->TestTrue(TEXT("Encode node succeeded"), Context->EncodeNode->ProgressInfo.Status == EAIMediaNodeExecutionStatus::Succeeded);
+    Context->Test->TestTrue(TEXT("Decode node succeeded"), Context->DecodeNode->ProgressInfo.Status == EAIMediaNodeExecutionStatus::Succeeded);
+    Context->Test->TestEqual(TEXT("Encode node preview kind is video"), Context->EncodeNode->ProgressInfo.PreviewKind, EAIMediaPreviewMediaKind::Video);
+    Context->Test->TestEqual(TEXT("Decode node preview kind is frame sequence"), Context->DecodeNode->ProgressInfo.PreviewKind, EAIMediaPreviewMediaKind::FrameSequence);
+    Context->Test->TestTrue(TEXT("Encoded video output exists"), !Context->EncodeNode->ProgressInfo.OutputPath.IsEmpty() && FPaths::FileExists(Context->EncodeNode->ProgressInfo.OutputPath));
+    Context->Test->TestTrue(TEXT("Decode produced preview frames"), Context->DecodeNode->ProgressInfo.PreviewSequenceFiles.Num() >= Context->ExpectedFrameCount);
+
+    if (EncodeSnapshot)
+    {
+        Context->Test->TestEqual(TEXT("Encode snapshot data type is video"), EncodeSnapshot->DataType, EAIMediaDataType::Video);
+        Context->Test->TestEqual(TEXT("Encode snapshot preview kind is video"), EncodeSnapshot->PreviewKind, EAIMediaPreviewMediaKind::Video);
+        Context->Test->TestTrue(TEXT("Encode snapshot primary path exists"), !EncodeSnapshot->PrimaryPath.IsEmpty() && FPaths::FileExists(EncodeSnapshot->PrimaryPath));
+        Context->Test->TestTrue(TEXT("Encode snapshot stores encoded video file"), EncodeSnapshot->ResolvedFiles.Num() == 1 && FPaths::FileExists(EncodeSnapshot->ResolvedFiles[0]));
+        Context->Test->TestEqual(TEXT("Encode snapshot poster path uses first source frame"), EncodeSnapshot->PosterPath, Context->SourceSequenceDirectory / TEXT("0001.png"));
+    }
+
+    if (DecodeSnapshot)
+    {
+        Context->Test->TestEqual(TEXT("Decode snapshot data type is frame sequence"), DecodeSnapshot->DataType, EAIMediaDataType::FrameSequence);
+        Context->Test->TestEqual(TEXT("Decode snapshot preview kind is frame sequence"), DecodeSnapshot->PreviewKind, EAIMediaPreviewMediaKind::FrameSequence);
+        Context->Test->TestTrue(TEXT("Decode snapshot resolved expected frame count"), DecodeSnapshot->ResolvedFiles.Num() >= Context->ExpectedFrameCount);
+        for (const FString& FramePath : DecodeSnapshot->ResolvedFiles)
+        {
+            Context->Test->TestTrue(FString::Printf(TEXT("Decoded frame exists: %s"), *FPaths::GetCleanFilename(FramePath)), FPaths::FileExists(FramePath));
+        }
+    }
+
+    Context->Test->TestTrue(TEXT("Encoded preview auto-refreshes after encode"), Context->EncodedPreviewNode->ProgressInfo.Status == EAIMediaNodeExecutionStatus::Succeeded);
+    Context->Test->TestEqual(TEXT("Encoded preview shows video"), Context->EncodedPreviewNode->ProgressInfo.PreviewKind, EAIMediaPreviewMediaKind::Video);
+    Context->Test->TestTrue(TEXT("Encoded preview points at mp4 output"), Context->EncodedPreviewNode->ProgressInfo.PreviewFilePath.EndsWith(TEXT(".mp4")));
+    Context->Test->TestEqual(TEXT("Encoded preview poster points at first source frame"), Context->EncodedPreviewNode->ProgressInfo.PreviewPosterFilePath, Context->SourceSequenceDirectory / TEXT("0001.png"));
+
+    Context->Test->TestTrue(TEXT("Decoded preview auto-refreshes after decode"), Context->DecodedPreviewNode->ProgressInfo.Status == EAIMediaNodeExecutionStatus::Succeeded);
+    Context->Test->TestEqual(TEXT("Decoded preview shows frame sequence"), Context->DecodedPreviewNode->ProgressInfo.PreviewKind, EAIMediaPreviewMediaKind::FrameSequence);
+    Context->Test->TestTrue(TEXT("Decoded preview sequence matches decode output"), Context->DecodedPreviewNode->ProgressInfo.PreviewSequenceFiles.Num() >= Context->ExpectedFrameCount);
+
+    FAIMediaResolvedPreviewData EncodedPreviewData;
+    Context->Test->TestTrue(TEXT("Encoded preview resolver returns data"), AIMediaPreviewResolver::ResolveDisplayPreviewData(Context->Workflow, Context->EncodedPreviewNode, EncodedPreviewData));
+    Context->Test->TestEqual(TEXT("Encoded preview resolver returns video kind"), EncodedPreviewData.Kind, EAIMediaPreviewMediaKind::Video);
+    Context->Test->TestTrue(TEXT("Encoded preview resolver returns mp4 path"), EncodedPreviewData.FilePath.EndsWith(TEXT(".mp4")));
+    Context->Test->TestEqual(TEXT("Encoded preview resolver returns poster frame"), EncodedPreviewData.PosterFilePath, Context->SourceSequenceDirectory / TEXT("0001.png"));
+
+    FAIMediaResolvedPreviewData DecodedPreviewData;
+    Context->Test->TestTrue(TEXT("Decoded preview resolver returns data"), AIMediaPreviewResolver::ResolveDisplayPreviewData(Context->Workflow, Context->DecodedPreviewNode, DecodedPreviewData));
+    Context->Test->TestEqual(TEXT("Decoded preview resolver returns frame sequence kind"), DecodedPreviewData.Kind, EAIMediaPreviewMediaKind::FrameSequence);
+    Context->Test->TestTrue(TEXT("Decoded preview resolver returns decoded frames"), DecodedPreviewData.SequenceFiles.Num() >= Context->ExpectedFrameCount);
+
+    Context->Test->TestNull(TEXT("Realtime encoded preview node does not persist offline snapshot"), Context->Workflow->FindNodeOutputSnapshot(Context->EncodedPreviewNode->NodeGuid));
+    Context->Test->TestNull(TEXT("Realtime decoded preview node does not persist offline snapshot"), Context->Workflow->FindNodeOutputSnapshot(Context->DecodedPreviewNode->NodeGuid));
+
+    if (Context->Workflow)
+    {
+        Context->Workflow->RemoveFromRoot();
+    }
+
+    return true;
+}
+
 bool FAIMediaEditorSubsystemAutomationTest::RunTest(const FString& Parameters)
 {
     UAIMediaEditorSubsystem* Subsystem = NewObject<UAIMediaEditorSubsystem>();
@@ -344,6 +694,14 @@ bool FAIMediaEditorSubsystemAutomationTest::RunTest(const FString& Parameters)
 
     UAIMediaRenderSequenceNode* RenderSequenceNode = nullptr;
 
+    UAIMediaMediaIONode* SnapshotNode = AddWorkflowNode<UAIMediaMediaIONode>(Workflow, 500, 420);
+    SnapshotNode->Operation = EAIMediaMediaIOOperation::SnapshotFrame;
+    SnapshotNode->Pins.Reset();
+    SnapshotNode->TargetDirectory.Path = TempRoot / TEXT("Snapshots");
+    SnapshotNode->OutputFileName = TEXT("selected_frame");
+    SnapshotNode->SnapshotFrameIndex = 1;
+    SnapshotNode->AllocateDefaultPins();
+
     TestTrue(TEXT("Connect A to compare"), ConnectPinsByName(ImportA, TEXT("Image"), CompareNode, TEXT("A")));
     TestTrue(TEXT("Connect B to compare"), ConnectPinsByName(ImportB, TEXT("Frames"), CompareNode, TEXT("B")));
     TestTrue(TEXT("Connect compare to export"), ConnectPinsByName(CompareNode, TEXT("A"), ExportNode, TEXT("Image")));
@@ -390,6 +748,86 @@ bool FAIMediaEditorSubsystemAutomationTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Compare preview kind for right sequence"), CompareResult.Metadata.FindRef(TEXT("compare_b_preview_kind")), TEXT("2"));
     TestTrue(TEXT("Compare result stores right sequence list"), CompareResult.Metadata.FindRef(TEXT("compare_b_sequence_files")).Contains(TEXT("0002.png")));
 
+    bool bSnapshotSucceeded = false;
+    FString SnapshotErrorMessage;
+    FString SnapshotOutputPath;
+    const FAIMediaExecutionValue SnapshotResult = Subsystem->ExecuteImmediateNode(SnapshotNode, ImportBValue, bSnapshotSucceeded, SnapshotErrorMessage, SnapshotOutputPath);
+    TestTrue(TEXT("Snapshot Frame immediate execution succeeds for sequence input"), bSnapshotSucceeded);
+    TestEqual(TEXT("Snapshot Frame outputs image data"), SnapshotResult.DataType, EAIMediaDataType::Image);
+    TestTrue(TEXT("Snapshot Frame output image exists"), !SnapshotOutputPath.IsEmpty() && FPaths::FileExists(SnapshotOutputPath));
+    TestEqual(TEXT("Snapshot Frame uses selected frame index"), SnapshotResult.Metadata.FindRef(TEXT("source_frame_index")), TEXT("1"));
+
+    int32 SnapshotSelectorFrameIndex = 0;
+    int32 SnapshotSelectorCommittedFrameIndex = INDEX_NONE;
+    TArray<FString> SnapshotSelectorSequenceFiles = {
+        TempRoot / TEXT("SelectorOnly/0001.png"),
+        TempRoot / TEXT("SelectorOnly/0002.png")
+    };
+    TSharedRef<SAIMediaPreviewViewport> SnapshotSelectorWidget =
+        SNew(SAIMediaPreviewViewport)
+        .PreviewHeight(80.f)
+        .ShowCaption(false)
+        .ShowExpandButton(false)
+        .ShowPlaybackControls(true)
+        .PreviewKind(EAIMediaPreviewMediaKind::FrameSequence)
+        .PreviewSequenceFiles(TAttribute<TArray<FString>>::CreateLambda([&SnapshotSelectorSequenceFiles]()
+        {
+            return SnapshotSelectorSequenceFiles;
+        }))
+        .PreviewFrameIndex(TAttribute<int32>::CreateLambda([&SnapshotSelectorFrameIndex]()
+        {
+            return SnapshotSelectorFrameIndex;
+        }))
+        .PreviewUpdatedAt(FDateTime::UtcNow())
+        .OnPreviewFrameIndexChanged(FAIMediaOnPreviewFrameIndexChanged::CreateLambda([&SnapshotSelectorFrameIndex](int32 NewFrameIndex)
+        {
+            SnapshotSelectorFrameIndex = NewFrameIndex;
+        }))
+        .OnPreviewFrameIndexCommitted(FAIMediaOnPreviewFrameIndexCommitted::CreateLambda([&SnapshotSelectorCommittedFrameIndex](int32 NewFrameIndex)
+        {
+            SnapshotSelectorCommittedFrameIndex = NewFrameIndex;
+        }));
+    TestEqual(TEXT("Snapshot selector starts on first frame"), SnapshotSelectorWidget->GetSequenceSliderValue(), 0.f);
+    TestEqual(TEXT("Snapshot selector shows timeline controls"), SnapshotSelectorWidget->GetPlaybackControlsVisibility(), EVisibility::Visible);
+    SnapshotSelectorWidget->HandlePlaybackSliderCaptureBegin();
+    SnapshotSelectorWidget->HandlePlaybackSliderChanged(1.f);
+    SnapshotSelectorWidget->HandlePlaybackSliderCaptureEnd();
+    TestEqual(TEXT("Snapshot selector drag chooses last frame"), SnapshotSelectorFrameIndex, 1);
+    TestEqual(TEXT("Snapshot selector commit reports selected frame"), SnapshotSelectorCommittedFrameIndex, 1);
+
+    TSharedRef<SAIMediaPreviewViewport> PausedSequenceWidget =
+        SNew(SAIMediaPreviewViewport)
+        .PreviewHeight(80.f)
+        .ShowCaption(false)
+        .ShowExpandButton(false)
+        .ShowPlaybackControls(true)
+        .PreviewKind(EAIMediaPreviewMediaKind::FrameSequence)
+        .PreviewSequenceFiles(TAttribute<TArray<FString>>::CreateLambda([&SnapshotSelectorSequenceFiles]()
+        {
+            return SnapshotSelectorSequenceFiles;
+        }))
+        .PreviewFrameIndex(0)
+        .PreviewUpdatedAt(FDateTime::UtcNow());
+    PausedSequenceWidget->HandlePlaybackSliderChanged(1.f);
+    PausedSequenceWidget->StopPlayback();
+    TestEqual(TEXT("Paused sequence preview keeps current frame"), PausedSequenceWidget->GetSequenceSliderValue(), 1.f);
+
+    FAIMediaJob SnapshotJob;
+    SnapshotJob.JobId = FGuid::NewGuid();
+    SnapshotJob.NodeId = SnapshotNode->NodeGuid;
+    SnapshotJob.Status = EAIMediaNodeExecutionStatus::Succeeded;
+    SnapshotJob.OutputPath = SnapshotOutputPath;
+    SnapshotJob.UpdatedAt = FDateTime::UtcNow();
+    Subsystem->PersistOfflineOutputSnapshot(Workflow, SnapshotNode, SnapshotResult, SnapshotOutputPath, SnapshotJob);
+    const FAIMediaNodeOutputSnapshot* SnapshotFrameOutput = Workflow->FindNodeOutputSnapshot(SnapshotNode->NodeGuid);
+    TestNotNull(TEXT("Snapshot Frame persists an offline output snapshot"), SnapshotFrameOutput);
+    if (SnapshotFrameOutput)
+    {
+        TestEqual(TEXT("Snapshot Frame persisted snapshot type is image"), SnapshotFrameOutput->DataType, EAIMediaDataType::Image);
+        TestEqual(TEXT("Snapshot Frame persisted preview kind is image"), SnapshotFrameOutput->PreviewKind, EAIMediaPreviewMediaKind::Image);
+        TestEqual(TEXT("Snapshot Frame persisted preview path"), SnapshotFrameOutput->PreviewPath, SnapshotOutputPath);
+    }
+
     bool bEncodeImmediateSucceeded = false;
     FString EncodeImmediateError;
     FString EncodeImmediateOutput;
@@ -414,6 +852,12 @@ bool FAIMediaEditorSubsystemAutomationTest::RunTest(const FString& Parameters)
 
     const FString WorkflowJsonFile = TempRoot / TEXT("workflow.json");
     FFileHelper::SaveStringToFile(TEXT("{\"1\":{\"inputs\":{\"image\":\"placeholder.png\"}}}"), *WorkflowJsonFile);
+    const FString Fp8WorkflowJsonFile = TempRoot / TEXT("workflow_fp8.json");
+    FFileHelper::SaveStringToFile(TEXT("{\"1\":{\"class_type\":\"CLIPLoader\",\"inputs\":{\"clip_name\":\"umt5_xxl_fp8_e4m3fn_scaled.safetensors\"}}}"), *Fp8WorkflowJsonFile);
+    const FString VisualWorkflowJsonFile = TempRoot / TEXT("workflow_visual.json");
+    FFileHelper::SaveStringToFile(TEXT("{\"nodes\":[],\"links\":[]}"), *VisualWorkflowJsonFile);
+    const FString VisualWorkflowWithPromptJsonFile = TempRoot / TEXT("workflow_visual_with_prompt.json");
+    FFileHelper::SaveStringToFile(TEXT("{\"nodes\":[],\"links\":[],\"extra\":{\"prompt\":{\"1\":{\"inputs\":{\"image\":\"embedded.png\"}}}}}"), *VisualWorkflowWithPromptJsonFile);
     UAIMediaComfyNode* LoadComfy = AddWorkflowNode<UAIMediaComfyNode>(Workflow, -300, -200);
     LoadComfy->Operation = EAIMediaComfyOperation::LoadWorkflow;
     LoadComfy->Pins.Reset();
@@ -441,12 +885,94 @@ bool FAIMediaEditorSubsystemAutomationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Load Comfy workflow immediate succeeds"), bComfyLoadSucceeded);
     TestTrue(TEXT("Loaded workflow json contains placeholder"), LoadedWorkflowValue.JsonPayload.Contains(TEXT("placeholder.png")));
 
+    LoadComfy->WorkflowJsonFile.FilePath = VisualWorkflowWithPromptJsonFile;
+    bool bVisualComfyLoadSucceeded = false;
+    FString VisualComfyLoadError;
+    FString VisualComfyLoadOutput;
+    const FAIMediaExecutionValue LoadedVisualWorkflowValue = Subsystem->ExecuteImmediateNode(LoadComfy, FAIMediaExecutionValue{}, bVisualComfyLoadSucceeded, VisualComfyLoadError, VisualComfyLoadOutput);
+    TestTrue(TEXT("Load Comfy workflow extracts embedded prompt graph from visual workflow"), bVisualComfyLoadSucceeded);
+    TestTrue(TEXT("Loaded visual workflow json contains embedded prompt payload"), LoadedVisualWorkflowValue.JsonPayload.Contains(TEXT("embedded.png")));
+    TestFalse(TEXT("Loaded visual workflow json no longer carries visual graph nodes array"), LoadedVisualWorkflowValue.JsonPayload.Contains(TEXT("\"nodes\"")));
+
+    LoadComfy->WorkflowJsonFile.FilePath = WorkflowJsonFile;
+
+    FString ComfySubmitValidationError;
+    TestTrue(TEXT("Submit Comfy job validation accepts API workflow json"), Subsystem->ValidateNodeForExecution(SubmitComfy, LoadedWorkflowValue, ComfySubmitValidationError));
+
+    LoadComfy->WorkflowJsonFile.FilePath = Fp8WorkflowJsonFile;
+    bool bFp8ComfyLoadSucceeded = false;
+    FString Fp8ComfyLoadError;
+    FString Fp8ComfyLoadOutput;
+    const FAIMediaExecutionValue LoadedFp8WorkflowValue = Subsystem->ExecuteImmediateNode(LoadComfy, FAIMediaExecutionValue{}, bFp8ComfyLoadSucceeded, Fp8ComfyLoadError, Fp8ComfyLoadOutput);
+    TestTrue(TEXT("FP8 Comfy workflow immediate load succeeds"), bFp8ComfyLoadSucceeded);
+    FString Fp8WorkflowValidationError;
+#if PLATFORM_MAC
+    TestFalse(TEXT("Submit Comfy job validation rejects FP8 Comfy workflow on macOS"), Subsystem->ValidateNodeForExecution(SubmitComfy, LoadedFp8WorkflowValue, Fp8WorkflowValidationError));
+    TestTrue(TEXT("FP8 validation explains macOS compatibility issue"), Fp8WorkflowValidationError.Contains(TEXT("FP8")));
+#else
+    TestTrue(TEXT("Submit Comfy job validation accepts FP8 Comfy workflow on non-mac platforms"), Subsystem->ValidateNodeForExecution(SubmitComfy, LoadedFp8WorkflowValue, Fp8WorkflowValidationError));
+#endif
+    LoadComfy->WorkflowJsonFile.FilePath = WorkflowJsonFile;
+
+    FAIMediaExecutionValue VisualWorkflowValue;
+    VisualWorkflowValue.DataType = EAIMediaDataType::WorkflowTemplate;
+    FFileHelper::LoadFileToString(VisualWorkflowValue.JsonPayload, *VisualWorkflowJsonFile);
+    FString VisualWorkflowValidationError;
+    TestFalse(TEXT("Submit Comfy job validation rejects visual workflow json"), Subsystem->ValidateNodeForExecution(SubmitComfy, VisualWorkflowValue, VisualWorkflowValidationError));
+    TestTrue(TEXT("Visual workflow validation explains API export requirement"), VisualWorkflowValidationError.Contains(TEXT("Export (API)")));
+
     bool bComfyOverrideSucceeded = false;
     FString ComfyOverrideError;
     FString ComfyOverrideOutput;
     const FAIMediaExecutionValue OverriddenWorkflowValue = Subsystem->ExecuteImmediateNode(OverrideComfy, LoadedWorkflowValue, bComfyOverrideSucceeded, ComfyOverrideError, ComfyOverrideOutput);
     TestTrue(TEXT("Override Comfy workflow immediate succeeds"), bComfyOverrideSucceeded);
     TestTrue(TEXT("Override Comfy workflow updates json"), OverriddenWorkflowValue.JsonPayload.Contains(TEXT("override.png")));
+
+    UAIMediaImageGenerationNode* TextToImageNode = AddWorkflowNode<UAIMediaImageGenerationNode>(Workflow, 450, -200);
+    TextToImageNode->Operation = EAIMediaImageGenerationOperation::TextToImage;
+    TextToImageNode->Pins.Reset();
+    TextToImageNode->Prompt = TEXT("Generate a clean product illustration");
+    TextToImageNode->AllocateDefaultPins();
+
+    UAIMediaImageGenerationNode* ImageToImageNode = AddWorkflowNode<UAIMediaImageGenerationNode>(Workflow, 700, -200);
+    ImageToImageNode->Operation = EAIMediaImageGenerationOperation::ImageToImage;
+    ImageToImageNode->Pins.Reset();
+    ImageToImageNode->Prompt = TEXT("Restyle the reference images");
+    ImageToImageNode->AllocateDefaultPins();
+
+    UAIMediaEditorSettings* MutableSettings = GetMutableDefault<UAIMediaEditorSettings>();
+    const FString PreviousImageApiKey = MutableSettings->ImageApiKey;
+    const FString PreviousImageApiBaseUrl = MutableSettings->ImageApiBaseUrl;
+    const FString PreviousImageApiModel = MutableSettings->ImageApiModel;
+    MutableSettings->ImageApiBaseUrl = TEXT("https://new.ailjf.cc");
+    MutableSettings->ImageApiModel = TEXT("gpt-image-2");
+    MutableSettings->ImageApiKey = TEXT("test-key");
+
+    FString TextToImageValidationError;
+    TestTrue(TEXT("Text to Image validation accepts configured API settings"), Subsystem->ValidateNodeForExecution(TextToImageNode, FAIMediaExecutionValue{}, TextToImageValidationError));
+
+    FAIMediaExecutionValue ImageReferenceValue;
+    ImageReferenceValue.DataType = EAIMediaDataType::FrameSequence;
+    ImageReferenceValue.FilePaths = { ImageA, Seq1, Seq2 };
+    FString ImageToImageValidationError;
+    TestTrue(TEXT("Image to Image validation accepts multiple reference images"), Subsystem->ValidateNodeForExecution(ImageToImageNode, ImageReferenceValue, ImageToImageValidationError));
+
+    MutableSettings->ImageApiKey.Reset();
+    FString MissingImageApiKeyValidationError;
+    TestFalse(TEXT("Text to Image validation rejects missing API key"), Subsystem->ValidateNodeForExecution(TextToImageNode, FAIMediaExecutionValue{}, MissingImageApiKeyValidationError));
+    TestTrue(TEXT("Missing API key validation explains project settings"), MissingImageApiKeyValidationError.Contains(TEXT("Image Generation")));
+    MutableSettings->ImageApiKey = TEXT("test-key");
+
+    FAIMediaExecutionValue InvalidImageReferenceValue;
+    InvalidImageReferenceValue.DataType = EAIMediaDataType::Video;
+    InvalidImageReferenceValue.FilePaths = { ImageA };
+    FString InvalidImageReferenceValidationError;
+    TestFalse(TEXT("Image to Image validation rejects video inputs"), Subsystem->ValidateNodeForExecution(ImageToImageNode, InvalidImageReferenceValue, InvalidImageReferenceValidationError));
+    TestTrue(TEXT("Image to Image validation explains supported inputs"), InvalidImageReferenceValidationError.Contains(TEXT("image")));
+
+    MutableSettings->ImageApiKey = PreviousImageApiKey;
+    MutableSettings->ImageApiBaseUrl = PreviousImageApiBaseUrl;
+    MutableSettings->ImageApiModel = PreviousImageApiModel;
 
     Subsystem->ExecuteNode(Workflow, CompareNode);
 
@@ -709,6 +1235,33 @@ bool FAIMediaEditorSubsystemAutomationTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("Offline sequence restore persists migrated selected frame index"), LegacySequenceViewState->SelectedFrameIndex, 1);
     }
 
+    UAIMediaMediaIONode* RemovableOfflineNode = AddWorkflowNode<UAIMediaMediaIONode>(RestoreWorkflow, 1200, 0);
+    RemovableOfflineNode->Operation = EAIMediaMediaIOOperation::ImportImage;
+    RemovableOfflineNode->Pins.Reset();
+    RemovableOfflineNode->AllocateDefaultPins();
+
+    FAIMediaNodeOutputSnapshot RemovableSnapshot;
+    RemovableSnapshot.DataType = EAIMediaDataType::Image;
+    RemovableSnapshot.PrimaryPath = ImageA;
+    RemovableSnapshot.ResolvedFiles = { ImageA };
+    RemovableSnapshot.PreviewKind = EAIMediaPreviewMediaKind::Image;
+    RemovableSnapshot.PreviewPath = ImageA;
+    RemovableSnapshot.bOutputReady = true;
+    RemovableSnapshot.UpdatedAt = FDateTime::UtcNow();
+    RestoreWorkflow->SetNodeOutputSnapshot(RemovableOfflineNode->NodeGuid, RemovableSnapshot);
+
+    FAIMediaNodeViewState RemovableViewState;
+    RemovableViewState.SelectedFrameIndex = 0;
+    RemovableViewState.bHasCompareSplitRatio = true;
+    RemovableViewState.CompareSplitRatio = 0.25f;
+    RemovableViewState.UpdatedAt = FDateTime::UtcNow();
+    RestoreWorkflow->SetNodeViewState(RemovableOfflineNode->NodeGuid, RemovableViewState);
+
+    const FGuid RemovedNodeId = RemovableOfflineNode->NodeGuid;
+    RestoreWorkflow->RemoveNode(RemovableOfflineNode);
+    TestNull(TEXT("Removing a node clears its output snapshot"), RestoreWorkflow->FindNodeOutputSnapshot(RemovedNodeId));
+    TestNull(TEXT("Removing a node clears its view state"), RestoreWorkflow->FindNodeViewState(RemovedNodeId));
+
     const FString RefreshDir = TempRoot / TEXT("Refresh");
     IFileManager::Get().MakeDirectory(*RefreshDir, true);
     const FString RefreshFile = RefreshDir / TEXT("refresh.png");
@@ -891,17 +1444,23 @@ bool FAIMediaEditorSubsystemAutomationTest::RunTest(const FString& Parameters)
 
 bool FAIMediaCompareViewportAutomationTest::RunTest(const FString& Parameters)
 {
+    const FString TempRoot = GetAutomationTestDirectory(TEXT("AIMediaCompareViewport"));
     const TArray<FString> LeftSequenceFiles =
     {
-        TEXT("E:/UEProject/AIVideo/Saved/Automation/A.png"),
-        TEXT("E:/UEProject/AIVideo/Saved/Automation/B.png")
+        TempRoot / TEXT("A.png"),
+        TempRoot / TEXT("B.png")
     };
 
     const TArray<FString> RightSequenceFiles =
     {
-        TEXT("E:/UEProject/AIVideo/Saved/Automation/C.png"),
-        TEXT("E:/UEProject/AIVideo/Saved/Automation/D.png")
+        TempRoot / TEXT("C.png"),
+        TempRoot / TEXT("D.png")
     };
+
+    TestTrue(TEXT("Save compare viewport frame A"), SavePngFile(LeftSequenceFiles[0], 1, 1, FColor::Red));
+    TestTrue(TEXT("Save compare viewport frame B"), SavePngFile(LeftSequenceFiles[1], 1, 1, FColor::Green));
+    TestTrue(TEXT("Save compare viewport frame C"), SavePngFile(RightSequenceFiles[0], 1, 1, FColor::Blue));
+    TestTrue(TEXT("Save compare viewport frame D"), SavePngFile(RightSequenceFiles[1], 1, 1, FColor::Yellow));
 
     TSharedRef<SAIMediaCompareViewport> Widget =
         SNew(SAIMediaCompareViewport)
@@ -916,6 +1475,23 @@ bool FAIMediaCompareViewportAutomationTest::RunTest(const FString& Parameters)
         .RightPreviewSequenceFiles(RightSequenceFiles)
         .SplitRatio(0.5f);
 
+    float BoundSplitRatio = 0.5f;
+    TSharedRef<SAIMediaCompareViewport> SyncWidget =
+        SNew(SAIMediaCompareViewport)
+        .PreviewHeight(90.f)
+        .ShowExpandButton(false)
+        .AutoPlay(false)
+        .LeftPreviewKind(EAIMediaPreviewMediaKind::FrameSequence)
+        .LeftPreviewFilePath(LeftSequenceFiles[0])
+        .LeftPreviewSequenceFiles(LeftSequenceFiles)
+        .RightPreviewKind(EAIMediaPreviewMediaKind::FrameSequence)
+        .RightPreviewFilePath(RightSequenceFiles[0])
+        .RightPreviewSequenceFiles(RightSequenceFiles)
+        .SplitRatio(TAttribute<float>::CreateLambda([&BoundSplitRatio]()
+        {
+            return BoundSplitRatio;
+        }));
+
     TestTrue(TEXT("Compare viewport can play frame sequences"), Widget->CanPlay());
     TestTrue(TEXT("Expand button visible by default"), Widget->GetExpandButtonVisibility() == EVisibility::Visible);
 
@@ -925,6 +1501,10 @@ bool FAIMediaCompareViewportAutomationTest::RunTest(const FString& Parameters)
     const FGeometry Geometry = FGeometry::MakeRoot(FVector2D(120.f, 90.f), FSlateLayoutTransform());
     Widget->UpdateSplitFromCursor(Geometry, FVector2D(90.f, 10.f));
     TestTrue(TEXT("Dragging compare split updates ratio"), FMath::IsNearlyEqual(Widget->CurrentSplitRatio, 0.75f, 0.05f));
+
+    BoundSplitRatio = 0.2f;
+    SyncWidget->SyncSplitRatioFromAttribute();
+    TestTrue(TEXT("Compare viewport pulls split ratio updates from bound attribute"), FMath::IsNearlyEqual(SyncWidget->CurrentSplitRatio, 0.2f, KINDA_SMALL_NUMBER));
 
     const int32 InitialFrameIndex = Widget->CurrentSequenceFrameIndex;
     Widget->AdvancePlaybackFrame();
@@ -1186,13 +1766,12 @@ bool FAIMediaGraphSchemaAutomationTest::RunTest(const FString& Parameters)
     UAIMediaRenderSequenceNode* RenderSequenceNode = nullptr;
     for (int32 Index = 0; Index < Builder.GetNumActions(); ++Index)
     {
-        const FGraphActionListBuilderBase::ActionGroup ActionGroup = Builder.GetAction(Index);
-        if (ActionGroup.Actions.IsEmpty() || !ActionGroup.Actions[0].IsValid())
+        const TSharedPtr<FEdGraphSchemaAction>& Action = Builder.GetSchemaAction(Index);
+        if (!Action.IsValid())
         {
             continue;
         }
 
-        const TSharedPtr<FEdGraphSchemaAction>& Action = ActionGroup.Actions[0];
         const FString ActionName = Action->GetMenuDescription().ToString();
         ActionNames.Add(ActionName);
         if (ActionName == TEXT("Render Sequence"))
@@ -1216,11 +1795,13 @@ bool FAIMediaGraphSchemaAutomationTest::RunTest(const FString& Parameters)
         TEXT("Export Sequence"),
         TEXT("Encode Video"),
         TEXT("Decode Video"),
+        TEXT("Snapshot Frame"),
         TEXT("Preview Media"),
         TEXT("Load Workflow JSON"),
         TEXT("Override Workflow Parameters"),
         TEXT("Submit Comfy Job"),
         TEXT("Fetch Comfy Result"),
+        TEXT("Image Generation"),
         TEXT("Cache Result"),
         TEXT("Path / Metadata"),
         TEXT("Preview"),
@@ -1237,7 +1818,7 @@ bool FAIMediaGraphSchemaAutomationTest::RunTest(const FString& Parameters)
 
     if (RenderSequenceAction.IsValid())
     {
-        UEdGraphNode* CreatedNode = RenderSequenceAction->PerformAction(Graph, nullptr, FVector2D(120.f, 50.f), true);
+        UEdGraphNode* CreatedNode = RenderSequenceAction->PerformAction(Graph, nullptr, FVector2f(120.f, 50.f), true);
         RenderSequenceNode = Cast<UAIMediaRenderSequenceNode>(CreatedNode);
     }
     if (!RenderSequenceNode)
@@ -1259,7 +1840,7 @@ bool FAIMediaGraphSchemaAutomationTest::RunTest(const FString& Parameters)
     UAIMediaUtilityNode* CompareNodeForAction = nullptr;
     if (CompareMediaAction.IsValid())
     {
-        UEdGraphNode* CreatedNode = CompareMediaAction->PerformAction(Graph, nullptr, FVector2D(260.f, 50.f), true);
+        UEdGraphNode* CreatedNode = CompareMediaAction->PerformAction(Graph, nullptr, FVector2f(260.f, 50.f), true);
         CompareNodeForAction = Cast<UAIMediaUtilityNode>(CreatedNode);
     }
     if (!CompareNodeForAction)
@@ -1297,7 +1878,10 @@ bool FAIMediaGraphSchemaAutomationTest::RunTest(const FString& Parameters)
     UAIMediaMediaIONode* ImportImage = AddWorkflowNode<UAIMediaMediaIONode>(Workflow, -200, 0);
     ImportImage->Operation = EAIMediaMediaIOOperation::ImportImage;
     ImportImage->Pins.Reset();
-    ImportImage->SourceFile.FilePath = TEXT("E:/UEProject/AIVideo/Saved/Automation/A.png");
+    const FString TempRoot = GetAutomationTestDirectory(TEXT("AIMediaGraphSchema"));
+    const FString ImportImagePath = TempRoot / TEXT("A.png");
+    TestTrue(TEXT("Save graph schema import image"), SavePngFile(ImportImagePath, 1, 1, FColor::Red));
+    ImportImage->SourceFile.FilePath = ImportImagePath;
     ImportImage->AllocateDefaultPins();
 
     UAIMediaUtilityNode* CompareNode = AddWorkflowNode<UAIMediaUtilityNode>(Workflow, 0, 0);
@@ -1330,3 +1914,38 @@ bool FAIMediaRenderRefreshAutomationTest::RunTest(const FString& Parameters)
     return true;
 }
 
+bool FAIMediaRenderSequenceAutomationTest::RunTest(const FString& Parameters)
+{
+    if (!GEditor)
+    {
+        AddError(TEXT("GEditor is unavailable for render sequence automation test."));
+        return false;
+    }
+
+    TSharedPtr<FAIMediaRenderSequenceTestContext> Context = MakeShared<FAIMediaRenderSequenceTestContext>();
+    Context->Test = this;
+
+    ADD_LATENT_AUTOMATION_COMMAND(FAIMediaStartRenderSequenceCommand(Context));
+    ADD_LATENT_AUTOMATION_COMMAND(FAIMediaWaitForRenderSequenceWorkflowCommand(Context));
+    ADD_LATENT_AUTOMATION_COMMAND(FAIMediaAssertRenderSequenceCommand(Context));
+    return true;
+}
+
+bool FAIMediaMediaIOEncodeDecodeAutomationTest::RunTest(const FString& Parameters)
+{
+    if (!GEditor)
+    {
+        AddError(TEXT("GEditor is unavailable for media IO encode/decode automation test."));
+        return false;
+    }
+
+    TSharedPtr<FAIMediaMediaIOEncodeDecodeTestContext> Context = MakeShared<FAIMediaMediaIOEncodeDecodeTestContext>();
+    Context->Test = this;
+
+    ADD_LATENT_AUTOMATION_COMMAND(FAIMediaStartMediaIOEncodeDecodeCommand(Context));
+    ADD_LATENT_AUTOMATION_COMMAND(FAIMediaWaitForMediaIOEncodeDecodeCommand(Context));
+    ADD_LATENT_AUTOMATION_COMMAND(FAIMediaAssertMediaIOEncodeDecodeCommand(Context));
+    return true;
+}
+
+#endif

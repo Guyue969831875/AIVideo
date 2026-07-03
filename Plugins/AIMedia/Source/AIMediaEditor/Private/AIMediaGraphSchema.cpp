@@ -2,6 +2,7 @@
 
 #include "AIMediaComfyNode.h"
 #include "AIMediaGraphNode.h"
+#include "AIMediaImageGenerationNode.h"
 #include "AIMediaMediaIONode.h"
 #include "AIMediaRenderNode.h"
 #include "AIMediaUtilityNode.h"
@@ -13,6 +14,89 @@
 
 namespace
 {
+    static bool IsImageGenerationSourcePin(const UEdGraphPin* Pin)
+    {
+        if (!Pin || Pin->Direction != EGPD_Input)
+        {
+            return false;
+        }
+
+        const UAIMediaImageGenerationNode* ImageGenerationNode = Cast<UAIMediaImageGenerationNode>(Pin->GetOwningNode());
+        return ImageGenerationNode
+            && ImageGenerationNode->Operation == EAIMediaImageGenerationOperation::ImageToImage
+            && Pin->PinName == TEXT("Source");
+    }
+
+    static bool AllowsMultipleIncomingConnections(const UEdGraphPin* Pin)
+    {
+        if (!Pin || Pin->Direction != EGPD_Input)
+        {
+            return false;
+        }
+
+        return IsImageGenerationSourcePin(Pin);
+    }
+
+    static EAIMediaDataType ResolveEffectiveOutputDataType(const UEdGraphPin* Pin, TSet<const UEdGraphPin*>& VisitedPins)
+    {
+        if (!Pin || Pin->Direction != EGPD_Output || VisitedPins.Contains(Pin))
+        {
+            return EAIMediaDataType::None;
+        }
+
+        VisitedPins.Add(Pin);
+
+        const EAIMediaDataType PinDataType = UAIMediaGraphNode::PinCategoryToDataType(Pin->PinType.PinCategory);
+        if (PinDataType != EAIMediaDataType::Any)
+        {
+            return PinDataType;
+        }
+
+        if (const UAIMediaUtilityNode* UtilityNode = Cast<UAIMediaUtilityNode>(Pin->GetOwningNode()))
+        {
+            const FName InputPinName = Pin->PinName;
+            if (UEdGraphPin* const* InputPinPtr = UtilityNode->Pins.FindByPredicate(
+                [InputPinName](const UEdGraphPin* CandidatePin)
+                {
+                    return CandidatePin && CandidatePin->Direction == EGPD_Input && CandidatePin->PinName == InputPinName;
+                }))
+            {
+                const UEdGraphPin* InputPin = *InputPinPtr;
+                if (InputPin && InputPin->LinkedTo.Num() > 0)
+                {
+                    return ResolveEffectiveOutputDataType(InputPin->LinkedTo[0], VisitedPins);
+                }
+            }
+        }
+
+        if (const UAIMediaMediaIONode* MediaIONode = Cast<UAIMediaMediaIONode>(Pin->GetOwningNode()))
+        {
+            if (MediaIONode->Operation == EAIMediaMediaIOOperation::PreviewMedia && Pin->PinName == TEXT("Source"))
+            {
+                if (UEdGraphPin* const* InputPinPtr = MediaIONode->Pins.FindByPredicate(
+                    [](const UEdGraphPin* CandidatePin)
+                    {
+                        return CandidatePin && CandidatePin->Direction == EGPD_Input && CandidatePin->PinName == TEXT("Source");
+                    }))
+                {
+                    const UEdGraphPin* InputPin = *InputPinPtr;
+                    if (InputPin && InputPin->LinkedTo.Num() > 0)
+                    {
+                        return ResolveEffectiveOutputDataType(InputPin->LinkedTo[0], VisitedPins);
+                    }
+                }
+            }
+        }
+
+        return EAIMediaDataType::Any;
+    }
+
+    static EAIMediaDataType ResolveEffectiveOutputDataType(const UEdGraphPin* Pin)
+    {
+        TSet<const UEdGraphPin*> VisitedPins;
+        return ResolveEffectiveOutputDataType(Pin, VisitedPins);
+    }
+
     struct FAIMediaGraphSchemaAction_NewNode final : public FEdGraphSchemaAction
     {
         UClass* NodeClass = nullptr;
@@ -63,6 +147,7 @@ void UAIMediaGraphSchema::GetGraphContextActions(FGraphContextMenuBuilder& Conte
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("MediaCategory", "Media IO"), LOCTEXT("ExportSequenceAction", "Export Sequence"), UAIMediaMediaIONode::StaticClass(), TEXT("ExportSequence")));
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("MediaCategory", "Media IO"), LOCTEXT("EncodeVideoAction", "Encode Video"), UAIMediaMediaIONode::StaticClass(), TEXT("EncodeVideo")));
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("MediaCategory", "Media IO"), LOCTEXT("DecodeVideoAction", "Decode Video"), UAIMediaMediaIONode::StaticClass(), TEXT("DecodeVideo")));
+    ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("MediaCategory", "Media IO"), LOCTEXT("SnapshotFrameAction", "Snapshot Frame"), UAIMediaMediaIONode::StaticClass(), TEXT("SnapshotFrame")));
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("MediaCategory", "Media IO"), LOCTEXT("PreviewMediaAction", "Preview Media"), UAIMediaMediaIONode::StaticClass(), TEXT("PreviewMedia")));
 
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("ComfyCategory", "ComfyUI"), LOCTEXT("LoadWorkflowAction", "Load Workflow JSON"), UAIMediaComfyNode::StaticClass(), TEXT("LoadWorkflow")));
@@ -70,10 +155,29 @@ void UAIMediaGraphSchema::GetGraphContextActions(FGraphContextMenuBuilder& Conte
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("ComfyCategory", "ComfyUI"), LOCTEXT("SubmitJobAction", "Submit Comfy Job"), UAIMediaComfyNode::StaticClass(), TEXT("SubmitJob")));
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("ComfyCategory", "ComfyUI"), LOCTEXT("FetchResultAction", "Fetch Comfy Result"), UAIMediaComfyNode::StaticClass(), TEXT("FetchResult")));
 
+    ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("ImageCategory", "Image Generation"), LOCTEXT("ImageGenerationAction", "Image Generation"), UAIMediaImageGenerationNode::StaticClass(), TEXT("ImageGeneration")));
+
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("UtilityCategory", "Utility"), LOCTEXT("CacheResultAction", "Cache Result"), UAIMediaUtilityNode::StaticClass(), TEXT("CacheResult")));
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("UtilityCategory", "Utility"), LOCTEXT("PathMetadataAction", "Path / Metadata"), UAIMediaUtilityNode::StaticClass(), TEXT("PathMetadata")));
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("UtilityCategory", "Utility"), LOCTEXT("PreviewAction", "Preview"), UAIMediaUtilityNode::StaticClass(), TEXT("Preview")));
     ContextMenuBuilder.AddAction(MakeShared<FAIMediaGraphSchemaAction_NewNode>(LOCTEXT("UtilityCategory", "Utility"), LOCTEXT("CompareAction", "Compare Media"), UAIMediaUtilityNode::StaticClass(), TEXT("Compare")));
+}
+
+void UAIMediaGraphSchema::GetContextMenuActions(UToolMenu* Menu, UGraphNodeContextMenuContext* Context) const
+{
+    if (Context && Context->Node)
+    {
+        FToolMenuSection& Section = Menu->AddSection("AIMediaNodeActions", LOCTEXT("AIMediaNodeActions", "Node Actions"));
+        Section.AddMenuEntry(FGenericCommands::Get().Delete);
+        Section.AddMenuEntry(FGenericCommands::Get().Cut);
+        Section.AddMenuEntry(FGenericCommands::Get().Copy);
+        Section.AddMenuEntry(FGenericCommands::Get().Duplicate);
+    }
+    else
+    {
+        FToolMenuSection& Section = Menu->AddSection("AIMediaGraphActions", LOCTEXT("AIMediaGraphActions", "Graph Actions"));
+        Section.AddMenuEntry(FGenericCommands::Get().Paste);
+    }
 }
 
 const FPinConnectionResponse UAIMediaGraphSchema::CanCreateConnection(const UEdGraphPin* A, const UEdGraphPin* B) const
@@ -105,7 +209,40 @@ const FPinConnectionResponse UAIMediaGraphSchema::CanCreateConnection(const UEdG
         return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW, LOCTEXT("TypeMismatch", "Pin types are not compatible."));
     }
 
+    const UEdGraphPin* InputPin = A->Direction == EGPD_Input ? A : B;
+    const UEdGraphPin* OutputPin = A->Direction == EGPD_Output ? A : B;
+
+    if (IsImageGenerationSourcePin(InputPin))
+    {
+        const EAIMediaDataType EffectiveOutputType = ResolveEffectiveOutputDataType(OutputPin);
+        if (EffectiveOutputType == EAIMediaDataType::Video || EffectiveOutputType == EAIMediaDataType::FrameSequence)
+        {
+            return FPinConnectionResponse(
+                CONNECT_RESPONSE_DISALLOW,
+                LOCTEXT("ImageGenerationSourceMismatch", "Image Generation source only accepts image inputs."));
+        }
+    }
+
+    if (InputPin && InputPin->LinkedTo.Num() > 0 && !AllowsMultipleIncomingConnections(InputPin))
+    {
+        return FPinConnectionResponse(
+            InputPin == A ? CONNECT_RESPONSE_BREAK_OTHERS_A : CONNECT_RESPONSE_BREAK_OTHERS_B,
+            LOCTEXT("ReplaceExistingInput", "Replace existing input connection"));
+    }
+
     return FPinConnectionResponse(CONNECT_RESPONSE_MAKE, LOCTEXT("ConnectPins", "Connect pins"));
+}
+
+bool UAIMediaGraphSchema::TryCreateConnection(UEdGraphPin* A, UEdGraphPin* B) const
+{
+    UEdGraphPin* InputPin = A && A->Direction == EGPD_Input ? A : B;
+    if (InputPin && InputPin->LinkedTo.Num() > 0 && !AllowsMultipleIncomingConnections(InputPin))
+    {
+        InputPin->Modify();
+        InputPin->BreakAllPinLinks();
+    }
+
+    return Super::TryCreateConnection(A, B);
 }
 
 FLinearColor UAIMediaGraphSchema::GetPinTypeColor(const FEdGraphPinType& PinType) const

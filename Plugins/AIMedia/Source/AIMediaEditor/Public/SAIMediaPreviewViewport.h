@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AIMediaEditorSubsystem.h"
 #include "CoreMinimal.h"
 #include "AIMediaTypes.h"
 #include "FileMediaSource.h"
@@ -12,7 +13,6 @@
 class UTexture;
 class UTexture2D;
 class UAIMediaEditorSubsystem;
-struct FAIMediaNodeRefreshNotification;
 
 struct FAIMediaPreviewVideoSession
 {
@@ -86,16 +86,20 @@ DECLARE_DELEGATE_OneParam(FAIMediaOnPreviewFrameIndexCommitted, int32);
 
 class SAIMediaPreviewViewport final : public SCompoundWidget
 {
+    SLATE_DECLARE_WIDGET(SAIMediaPreviewViewport, SCompoundWidget)
+
 public:
     SLATE_BEGIN_ARGS(SAIMediaPreviewViewport)
         : _PreviewHeight(90.f)
         , _ShowCaption(true)
         , _ShowExpandButton(true)
+        , _ShowPlaybackControls(false)
         , _AutoPlay(false)
     {}
         SLATE_ARGUMENT(float, PreviewHeight)
         SLATE_ARGUMENT(bool, ShowCaption)
         SLATE_ARGUMENT(bool, ShowExpandButton)
+        SLATE_ARGUMENT(bool, ShowPlaybackControls)
         SLATE_ARGUMENT(bool, AutoPlay)
         SLATE_ATTRIBUTE(EAIMediaPreviewMediaKind, PreviewKind)
         SLATE_ATTRIBUTE(FString, PreviewFilePath)
@@ -103,6 +107,8 @@ public:
         SLATE_ATTRIBUTE(FString, OutputPath)
         SLATE_ATTRIBUTE(TArray<FString>, PreviewSequenceFiles)
         SLATE_ATTRIBUTE(int32, PreviewFrameIndex)
+        SLATE_ATTRIBUTE(double, VideoFrameRate)
+        SLATE_ATTRIBUTE(double, VideoDurationSeconds)
         SLATE_ATTRIBUTE(FDateTime, PreviewUpdatedAt)
         SLATE_ATTRIBUTE(FGuid, NodeId)
         SLATE_EVENT(FAIMediaOnPreviewFrameIndexChanged, OnPreviewFrameIndexChanged)
@@ -112,7 +118,10 @@ public:
     void Construct(const FArguments& InArgs);
     virtual ~SAIMediaPreviewViewport() override;
     virtual FReply OnMouseButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override;
+    virtual FReply OnMouseButtonUp(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override;
     virtual FReply OnMouseButtonDoubleClick(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override;
+    virtual FReply OnMouseMove(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override;
+    virtual FReply OnMouseWheel(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override;
     virtual void OnMouseEnter(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override;
     virtual void OnMouseLeave(const FPointerEvent& MouseEvent) override;
 
@@ -120,6 +129,8 @@ private:
     friend class FAIMediaEditorSubsystemAutomationTest;
 
     FOptionalSize GetViewportWidth() const;
+    FOptionalSize GetViewportHeight() const;
+    float GetCompactViewportWidth() const;
     void TickSequencePlayback(double CurrentTime);
     void RefreshStaticPreviewTexture() const;
     void SyncPreviewUpdateState() const;
@@ -166,9 +177,16 @@ private:
     FText GetTogglePlaybackText() const;
     FText GetLoopModeText() const;
     FText GetPlaybackStatusText() const;
+    TOptional<FSlateRenderTransform> GetPreviewImageRenderTransform() const;
+    bool CanUseZoomPan() const;
+    void ResetZoomPan() const;
     float GetSequenceSliderValue() const;
     EVisibility GetSequenceSliderVisibility() const;
     float GetPlaybackSliderValue() const;
+    int32 GetCurrentVideoFrameIndex() const;
+    void BroadcastVideoFrameIndex(bool bCommitted) const;
+    double GetResolvedVideoFrameRate() const;
+    double GetResolvedVideoDurationSeconds() const;
     bool CanPlay() const;
     bool IsPlaying() const;
 
@@ -184,6 +202,8 @@ private:
     TAttribute<FString> OutputPathAttr;
     TAttribute<TArray<FString>> PreviewSequenceFilesAttr;
     TAttribute<int32> PreviewFrameIndexAttr;
+    TAttribute<double> VideoFrameRateAttr;
+    TAttribute<double> VideoDurationSecondsAttr;
     TAttribute<FDateTime> PreviewUpdatedAtAttr;
     TAttribute<FGuid> NodeIdAttr;
     FAIMediaOnPreviewFrameIndexChanged OnPreviewFrameIndexChanged;
@@ -192,6 +212,7 @@ private:
     float PreviewHeight = 90.f;
     bool bShowCaption = true;
     bool bShowExpandButton = true;
+    bool bShowPlaybackControls = false;
     bool bAutoPlay = false;
     bool bExpandedMode = false;
 
@@ -211,8 +232,14 @@ private:
     mutable bool bIsScrubbingSequence = false;
     mutable bool bIsScrubbingPlayback = false;
     mutable bool bLoopPlayback = true;
+    mutable bool bIsPanningPreview = false;
     mutable int32 CurrentSequenceFrameIndex = 0;
+    mutable int32 LastSyncedPreviewFrameIndex = INDEX_NONE;
+    mutable int32 CurrentVideoFrameIndex = 0;
     mutable double LastSequenceFrameAdvanceSeconds = 0.0;
+    mutable float ExpandedPreviewZoom = 1.0f;
+    mutable FVector2D ExpandedPreviewPan = FVector2D::ZeroVector;
+    mutable FVector2D LastPreviewPanScreenPosition = FVector2D::ZeroVector;
 
     mutable TWeakPtr<SWindow> ExpandedWindow;
     mutable TWeakPtr<SAIMediaPreviewViewport> ExpandedViewport;

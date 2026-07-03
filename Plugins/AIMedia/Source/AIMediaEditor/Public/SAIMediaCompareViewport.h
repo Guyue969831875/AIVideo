@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AIMediaEditorSubsystem.h"
 #include "CoreMinimal.h"
 #include "AIMediaTypes.h"
 #include "Delegates/DelegateCombinations.h"
@@ -12,7 +13,6 @@
 
 class SWindow;
 class UAIMediaEditorSubsystem;
-struct FAIMediaNodeRefreshNotification;
 
 DECLARE_DELEGATE_OneParam(FAIMediaOnSplitRatioChanged, float);
 
@@ -25,6 +25,8 @@ enum class EAIMediaCompareSide : uint8
 
 class SAIMediaCompareViewport final : public SCompoundWidget
 {
+    SLATE_DECLARE_WIDGET(SAIMediaCompareViewport, SCompoundWidget)
+
 public:
     SLATE_BEGIN_ARGS(SAIMediaCompareViewport)
         : _PreviewHeight(90.f)
@@ -64,6 +66,7 @@ private:
     float GetCompactViewportWidth() const;
     float GetEffectiveViewportWidth() const;
     FOptionalSize GetViewportWidth() const;
+    void SyncSplitRatioFromAttribute();
     const FSlateBrush* GetLeftBrush() const;
     const FSlateBrush* GetRightBrush() const;
     const FSlateBrush* GetBrushForSide(EAIMediaCompareSide Side) const;
@@ -74,6 +77,7 @@ private:
     void EnsureVideoObjects(EAIMediaCompareSide Side) const;
     void TickPlayback(double CurrentTime) const;
     void OpenExpandedPreviewWindow() const;
+    void HandleExpandedWindowClosed(const TSharedRef<SWindow>& ClosedWindow) const;
     void UpdateSplitFromCursor(const FGeometry& MyGeometry, const FVector2D& ScreenSpacePosition);
     void HandlePreviewFileReleaseRequested(const FString& FilePath) const;
     void HandlePreviewFileResumeRequested(const FString& FilePath) const;

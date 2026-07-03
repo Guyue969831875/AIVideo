@@ -5,7 +5,9 @@
 #include "AIMediaGraphNode.h"
 #include "AIMediaPreviewResolver.h"
 #include "AIMediaWorkflowAsset.h"
+#include "AIMediaImageGenerationNode.h"
 #include "GraphEditor.h"
+#include "EdGraphUtilities.h"
 #include "IDetailsView.h"
 #include "Modules/ModuleManager.h"
 #include "PropertyEditorModule.h"
@@ -14,6 +16,8 @@
 #include "ScopedTransaction.h"
 #include "Framework/Commands/GenericCommands.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "GenericPlatform/GenericPlatformApplicationMisc.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SBorder.h"
@@ -30,6 +34,44 @@ const FName FAIMediaWorkflowEditorToolkit::JobsTabId(TEXT("AIMediaWorkflowEditor
 
 namespace
 {
+    class FAIMediaWorkflowEditorCommands final : public TCommands<FAIMediaWorkflowEditorCommands>
+    {
+    public:
+        FAIMediaWorkflowEditorCommands()
+            : TCommands<FAIMediaWorkflowEditorCommands>(
+                TEXT("AIMediaWorkflowEditorCommands"),
+                NSLOCTEXT("AIMediaWorkflowEditorToolkit", "AIMediaWorkflowEditorCommands", "AI Media Workflow Editor Commands"),
+                NAME_None,
+                FAppStyle::GetAppStyleSetName())
+        {
+        }
+
+        virtual void RegisterCommands() override
+        {
+#if PLATFORM_MAC
+            UI_COMMAND(CutNodes, "Cut Nodes", "Cut selected nodes", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::X));
+            UI_COMMAND(CopyNodes, "Copy Nodes", "Copy selected nodes", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::C));
+            UI_COMMAND(PasteNodes, "Paste Nodes", "Paste nodes", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::V));
+            UI_COMMAND(DuplicateNodes, "Duplicate Nodes", "Duplicate selected nodes", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::D));
+#else
+            UI_COMMAND(CutNodes, "Cut Nodes", "Cut selected nodes", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::X));
+            UI_COMMAND(CopyNodes, "Copy Nodes", "Copy selected nodes", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::C));
+            UI_COMMAND(PasteNodes, "Paste Nodes", "Paste nodes", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::V));
+            UI_COMMAND(DuplicateNodes, "Duplicate Nodes", "Duplicate selected nodes", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::D));
+#endif
+        }
+
+        TSharedPtr<FUICommandInfo> CutNodes;
+        TSharedPtr<FUICommandInfo> CopyNodes;
+        TSharedPtr<FUICommandInfo> PasteNodes;
+        TSharedPtr<FUICommandInfo> DuplicateNodes;
+    };
+
+    static bool CanParticipateInClipboardOperation(const UEdGraphNode* Node)
+    {
+        return Node && Node->CanDuplicateNode();
+    }
+
     static bool HasUpstreamConnection(UAIMediaGraphNode* Node)
     {
         if (!Node)
@@ -416,12 +458,15 @@ void FAIMediaWorkflowEditorToolkit::InitEditor(const EToolkitMode::Type Mode, co
 
     SGraphEditor::FGraphEditorEvents Events;
     Events.OnSelectionChanged = SGraphEditor::FOnSelectionChanged::CreateSP(this, &FAIMediaWorkflowEditorToolkit::HandleSelectionChanged);
+    Events.OnFocused = SGraphEditor::FOnFocused::CreateSP(this, &FAIMediaWorkflowEditorToolkit::HandleGraphEditorFocused);
+    Events.OnNodeSingleClicked = SGraphEditor::FOnNodeSingleClicked::CreateSP(this, &FAIMediaWorkflowEditorToolkit::HandleGraphNodeSingleClicked);
 
     GraphEditor = SNew(SGraphEditor)
-        .AdditionalCommands(GetToolkitCommands())
+        .AdditionalCommands(GraphEditorCommands)
         .Appearance(AppearanceInfo)
         .GraphToEdit(WorkflowAsset->Graph.Get())
         .GraphEvents(Events);
+    FocusedGraphEditor = GraphEditor;
 
     const TSharedRef<FTabManager::FLayout> Layout = FTabManager::NewLayout("AIMediaWorkflowEditorLayout_v1")
         ->AddArea
@@ -540,11 +585,238 @@ TSharedRef<SDockTab> FAIMediaWorkflowEditorToolkit::SpawnJobsTab(const FSpawnTab
 
 void FAIMediaWorkflowEditorToolkit::BindCommands()
 {
+    if (!FAIMediaWorkflowEditorCommands::IsRegistered())
+    {
+        FAIMediaWorkflowEditorCommands::Register();
+    }
+
     const TSharedRef<FUICommandList>& CommandList = GetToolkitCommands();
+    const FAIMediaWorkflowEditorCommands& AIMediaCommands = FAIMediaWorkflowEditorCommands::Get();
+    CommandList->MapAction(
+        FGenericCommands::Get().Cut,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CutSelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanCutSelectedNodes));
+    CommandList->MapAction(
+        FGenericCommands::Get().Copy,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CopySelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanCopySelectedNodes));
+    CommandList->MapAction(
+        FGenericCommands::Get().Paste,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::PasteNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanPasteNodes));
+    CommandList->MapAction(
+        FGenericCommands::Get().Duplicate,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::DuplicateSelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanDuplicateSelectedNodes));
     CommandList->MapAction(
         FGenericCommands::Get().Delete,
         FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::DeleteSelectedNodes),
         FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanDeleteSelectedNodes));
+
+    GraphEditorCommands = MakeShared<FUICommandList>();
+    GraphEditorCommands->MapAction(
+        FGenericCommands::Get().Cut,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CutSelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanCutSelectedNodes));
+    GraphEditorCommands->MapAction(
+        FGenericCommands::Get().Copy,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CopySelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanCopySelectedNodes));
+    GraphEditorCommands->MapAction(
+        FGenericCommands::Get().Paste,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::PasteNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanPasteNodes));
+    GraphEditorCommands->MapAction(
+        FGenericCommands::Get().Duplicate,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::DuplicateSelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanDuplicateSelectedNodes));
+    GraphEditorCommands->MapAction(
+        FGenericCommands::Get().Delete,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::DeleteSelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanDeleteSelectedNodes));
+    GraphEditorCommands->MapAction(
+        AIMediaCommands.CutNodes,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CutSelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanCutSelectedNodes));
+    GraphEditorCommands->MapAction(
+        AIMediaCommands.CopyNodes,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CopySelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanCopySelectedNodes));
+    GraphEditorCommands->MapAction(
+        AIMediaCommands.PasteNodes,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::PasteNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanPasteNodes));
+    GraphEditorCommands->MapAction(
+        AIMediaCommands.DuplicateNodes,
+        FExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::DuplicateSelectedNodes),
+        FCanExecuteAction::CreateSP(this, &FAIMediaWorkflowEditorToolkit::CanDuplicateSelectedNodes));
+}
+
+void FAIMediaWorkflowEditorToolkit::CutSelectedNodes()
+{
+    CopySelectedNodes();
+    DeleteSelectedNodes();
+}
+
+bool FAIMediaWorkflowEditorToolkit::CanCutSelectedNodes() const
+{
+    return CanCopySelectedNodes() && CanDeleteSelectedNodes();
+}
+
+void FAIMediaWorkflowEditorToolkit::CopySelectedNodes()
+{
+    DuplicateSelectedNodesToSide();
+}
+
+bool FAIMediaWorkflowEditorToolkit::CanCopySelectedNodes() const
+{
+    return CanDuplicateSelectedNodesToSide();
+}
+
+void FAIMediaWorkflowEditorToolkit::DuplicateSelectedNodesToSide()
+{
+    if (!GraphEditor.IsValid() || !WorkflowAsset || !WorkflowAsset->Graph)
+    {
+        return;
+    }
+
+    FGraphPanelSelectionSet SelectedNodes = GraphEditor->GetSelectedNodes();
+    TArray<UAIMediaGraphNode*> SourceNodes;
+    for (UObject* SelectedObject : SelectedNodes)
+    {
+        if (UAIMediaGraphNode* GraphNode = Cast<UAIMediaGraphNode>(SelectedObject))
+        {
+            if (CanParticipateInClipboardOperation(GraphNode))
+            {
+                SourceNodes.Add(GraphNode);
+            }
+        }
+    }
+
+    if (SourceNodes.IsEmpty())
+    {
+        return;
+    }
+
+    const FScopedTransaction Transaction(LOCTEXT("DuplicateAIMediaNodesToSide", "Duplicate AI Media Nodes To Side"));
+    WorkflowAsset->Modify();
+    WorkflowAsset->Graph->Modify();
+    GraphEditor->ClearSelectionSet();
+
+    for (UAIMediaGraphNode* SourceNode : SourceNodes)
+    {
+        if (UAIMediaGraphNode* DuplicatedNode = WorkflowAsset->DuplicateNode(SourceNode, 220, 24))
+        {
+            GraphEditor->SetNodeSelection(DuplicatedNode, true);
+        }
+    }
+
+    GraphEditor->NotifyGraphChanged();
+}
+
+void FAIMediaWorkflowEditorToolkit::PasteNodes()
+{
+    TSharedPtr<SGraphEditor> ActiveGraphEditor = FocusedGraphEditor.Pin();
+    if (!ActiveGraphEditor.IsValid())
+    {
+        ActiveGraphEditor = GraphEditor;
+    }
+
+    if (!ActiveGraphEditor.IsValid() || !WorkflowAsset || !WorkflowAsset->Graph)
+    {
+        return;
+    }
+
+    FString PastedText;
+    FGenericPlatformApplicationMisc::ClipboardPaste(PastedText);
+    if (PastedText.IsEmpty())
+    {
+        return;
+    }
+
+    const FScopedTransaction Transaction(LOCTEXT("PasteAIMediaNodes", "Paste AI Media Nodes"));
+    WorkflowAsset->Modify();
+    WorkflowAsset->Graph->Modify();
+
+    ActiveGraphEditor->ClearSelectionSet();
+
+    TSet<UEdGraphNode*> ImportedNodes;
+    FEdGraphUtilities::ImportNodesFromText(WorkflowAsset->Graph.Get(), PastedText, ImportedNodes);
+
+    const FVector2D PasteLocation = ActiveGraphEditor->GetPasteLocation2f();
+    FVector2D AveragePosition(0.f, 0.f);
+    int32 ImportedNodeCount = 0;
+    for (UEdGraphNode* GraphNode : ImportedNodes)
+    {
+        if (!GraphNode)
+        {
+            continue;
+        }
+
+        AveragePosition.X += GraphNode->NodePosX;
+        AveragePosition.Y += GraphNode->NodePosY;
+        ++ImportedNodeCount;
+    }
+
+    if (ImportedNodeCount > 0)
+    {
+        AveragePosition /= static_cast<float>(ImportedNodeCount);
+    }
+
+    for (UEdGraphNode* GraphNode : ImportedNodes)
+    {
+        if (!GraphNode)
+        {
+            continue;
+        }
+
+        GraphNode->CreateNewGuid();
+        GraphNode->NodePosX = GraphNode->NodePosX - AveragePosition.X + PasteLocation.X;
+        GraphNode->NodePosY = GraphNode->NodePosY - AveragePosition.Y + PasteLocation.Y;
+        GraphNode->SnapToGrid(16);
+        ActiveGraphEditor->SetNodeSelection(GraphNode, true);
+    }
+
+    WorkflowAsset->Graph->NotifyGraphChanged();
+    ActiveGraphEditor->NotifyGraphChanged();
+}
+
+bool FAIMediaWorkflowEditorToolkit::CanPasteNodes() const
+{
+    return false;
+}
+
+void FAIMediaWorkflowEditorToolkit::DuplicateSelectedNodes()
+{
+    CopySelectedNodes();
+    PasteNodes();
+}
+
+bool FAIMediaWorkflowEditorToolkit::CanDuplicateSelectedNodes() const
+{
+    return CanDuplicateSelectedNodesToSide();
+}
+
+bool FAIMediaWorkflowEditorToolkit::CanDuplicateSelectedNodesToSide() const
+{
+    if (!GraphEditor.IsValid())
+    {
+        return false;
+    }
+
+    const FGraphPanelSelectionSet SelectedNodes = GraphEditor->GetSelectedNodes();
+    for (UObject* SelectedObject : SelectedNodes)
+    {
+        if (const UEdGraphNode* GraphNode = Cast<UEdGraphNode>(SelectedObject))
+        {
+            if (CanParticipateInClipboardOperation(GraphNode))
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 void FAIMediaWorkflowEditorToolkit::DeleteSelectedNodes()
@@ -569,6 +841,12 @@ void FAIMediaWorkflowEditorToolkit::DeleteSelectedNodes()
         UEdGraphNode* GraphNode = Cast<UEdGraphNode>(SelectedObject);
         if (!GraphNode || !GraphNode->CanUserDeleteNode())
         {
+            continue;
+        }
+
+        if (UAIMediaGraphNode* AIMediaNode = Cast<UAIMediaGraphNode>(GraphNode))
+        {
+            WorkflowAsset->RemoveNode(AIMediaNode);
             continue;
         }
 
@@ -646,6 +924,20 @@ void FAIMediaWorkflowEditorToolkit::HandleSelectionChanged(const TSet<UObject*>&
     }
 
     DetailsView->SetObjects(SelectedObjects);
+}
+
+void FAIMediaWorkflowEditorToolkit::HandleGraphEditorFocused(const TSharedRef<SGraphEditor>& InFocusedGraphEditor)
+{
+    FocusedGraphEditor = InFocusedGraphEditor;
+}
+
+void FAIMediaWorkflowEditorToolkit::HandleGraphNodeSingleClicked(UObject* ClickedObject)
+{
+    if (GraphEditor.IsValid())
+    {
+        FocusedGraphEditor = GraphEditor;
+        FSlateApplication::Get().SetKeyboardFocus(GraphEditor.ToSharedRef(), EFocusCause::SetDirectly);
+    }
 }
 
 void FAIMediaWorkflowEditorToolkit::RefreshJobs()

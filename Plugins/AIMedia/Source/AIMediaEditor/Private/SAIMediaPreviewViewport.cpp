@@ -22,6 +22,12 @@
 #include "Widgets/SWindow.h"
 #include "Widgets/Text/STextBlock.h"
 
+SLATE_IMPLEMENT_WIDGET(SAIMediaPreviewViewport)
+
+void SAIMediaPreviewViewport::PrivateRegisterAttributes(FSlateAttributeInitializer&)
+{
+}
+
 namespace
 {
     constexpr double VideoPlaybackSafetySeconds = 1.0 / 30.0;
@@ -88,6 +94,8 @@ void SAIMediaPreviewViewport::Construct(const FArguments& InArgs)
     OutputPathAttr = InArgs._OutputPath;
     PreviewSequenceFilesAttr = InArgs._PreviewSequenceFiles;
     PreviewFrameIndexAttr = InArgs._PreviewFrameIndex;
+    VideoFrameRateAttr = InArgs._VideoFrameRate;
+    VideoDurationSecondsAttr = InArgs._VideoDurationSeconds;
     PreviewUpdatedAtAttr = InArgs._PreviewUpdatedAt;
     NodeIdAttr = InArgs._NodeId;
     OnPreviewFrameIndexChanged = InArgs._OnPreviewFrameIndexChanged;
@@ -95,8 +103,10 @@ void SAIMediaPreviewViewport::Construct(const FArguments& InArgs)
     PreviewHeight = InArgs._PreviewHeight;
     bShowCaption = InArgs._ShowCaption;
     bShowExpandButton = InArgs._ShowExpandButton;
+    bShowPlaybackControls = InArgs._ShowPlaybackControls;
     bAutoPlay = InArgs._AutoPlay;
     CurrentSequenceFrameIndex = 0;
+    CurrentVideoFrameIndex = FMath::Max(0, PreviewFrameIndexAttr.Get());
     CachedPreviewUpdatedAt = FDateTime::MinValue();
     SyncCurrentFrameIndexFromAttribute();
 
@@ -111,26 +121,30 @@ void SAIMediaPreviewViewport::Construct(const FArguments& InArgs)
     [
         SNew(SVerticalBox)
         + SVerticalBox::Slot()
-        .AutoHeight()
-        .HAlign(HAlign_Left)
+        .FillHeight(1.f)
+        .HAlign(HAlign_Fill)
+        .VAlign(VAlign_Fill)
         [
             SNew(SBorder)
-            .Padding(2.f)
+            .Padding_Lambda([this]() { return bExpandedMode ? 8.f : 2.f; })
             .BorderImage(FAppStyle::GetBrush("Graph.Node.Body"))
             [
                 SNew(SBox)
                 .WidthOverride(this, &SAIMediaPreviewViewport::GetViewportWidth)
-                .HeightOverride(PreviewHeight)
+                .HeightOverride(this, &SAIMediaPreviewViewport::GetViewportHeight)
                 [
                     SNew(SOverlay)
                     + SOverlay::Slot()
                     [
                         SNew(SScaleBox)
                         .Stretch(EStretch::ScaleToFit)
+                        .StretchDirection(EStretchDirection::Both)
                         [
                             SNew(SImage)
                             .Visibility(this, &SAIMediaPreviewViewport::GetImageVisibility)
                             .Image(this, &SAIMediaPreviewViewport::GetCurrentPreviewBrush)
+                            .RenderTransform(this, &SAIMediaPreviewViewport::GetPreviewImageRenderTransform)
+                            .RenderTransformPivot(FVector2D(0.5f, 0.5f))
                         ]
                     ]
                     + SOverlay::Slot()
@@ -262,11 +276,33 @@ FOptionalSize SAIMediaPreviewViewport::GetViewportWidth() const
 {
     if (bExpandedMode)
     {
-        return 920.f;
+        return FOptionalSize();
     }
 
-    const float Height = FMath::Max(PreviewHeight, 1.f);
-    return FMath::Clamp(Height * 1.35f, 112.f, 150.f);
+    return GetCompactViewportWidth();
+}
+
+FOptionalSize SAIMediaPreviewViewport::GetViewportHeight() const
+{
+    if (bExpandedMode)
+    {
+        return FOptionalSize();
+    }
+
+    RefreshStaticPreviewTexture();
+    const float Width = GetCompactViewportWidth();
+    const FVector2D ImageSize = PreviewBrush.ImageSize;
+    if (ImageSize.X > 1.f && ImageSize.Y > 1.f)
+    {
+        return FMath::Clamp((Width * ImageSize.Y) / ImageSize.X, 72.f, 220.f);
+    }
+
+    return PreviewHeight;
+}
+
+float SAIMediaPreviewViewport::GetCompactViewportWidth() const
+{
+    return 150.f;
 }
 
 SAIMediaPreviewViewport::~SAIMediaPreviewViewport()
@@ -301,6 +337,13 @@ SAIMediaPreviewViewport::~SAIMediaPreviewViewport()
 
 FReply SAIMediaPreviewViewport::OnMouseButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
+    if (bExpandedMode && CanUseZoomPan() && MouseEvent.GetEffectingButton() == EKeys::LeftMouseButton && ExpandedPreviewZoom > 1.0f)
+    {
+        bIsPanningPreview = true;
+        LastPreviewPanScreenPosition = MouseEvent.GetScreenSpacePosition();
+        return FReply::Handled().CaptureMouse(AsShared());
+    }
+
     if (MouseEvent.GetEffectingButton() != EKeys::LeftMouseButton)
     {
         return SCompoundWidget::OnMouseButtonDown(MyGeometry, MouseEvent);
@@ -346,6 +389,17 @@ FReply SAIMediaPreviewViewport::OnMouseButtonDown(const FGeometry& MyGeometry, c
     return HandlePlayClicked();
 }
 
+FReply SAIMediaPreviewViewport::OnMouseButtonUp(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
+{
+    if (bIsPanningPreview && MouseEvent.GetEffectingButton() == EKeys::LeftMouseButton)
+    {
+        bIsPanningPreview = false;
+        return FReply::Handled().ReleaseMouseCapture();
+    }
+
+    return SCompoundWidget::OnMouseButtonUp(MyGeometry, MouseEvent);
+}
+
 FReply SAIMediaPreviewViewport::OnMouseButtonDoubleClick(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
     if (MouseEvent.GetEffectingButton() == EKeys::LeftMouseButton && !bExpandedMode)
@@ -357,11 +411,50 @@ FReply SAIMediaPreviewViewport::OnMouseButtonDoubleClick(const FGeometry& MyGeom
     return FReply::Unhandled();
 }
 
+FReply SAIMediaPreviewViewport::OnMouseMove(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
+{
+    if (bIsPanningPreview && bExpandedMode && CanUseZoomPan())
+    {
+        const FVector2D CurrentScreenPosition = MouseEvent.GetScreenSpacePosition();
+        ExpandedPreviewPan += CurrentScreenPosition - LastPreviewPanScreenPosition;
+        LastPreviewPanScreenPosition = CurrentScreenPosition;
+        return FReply::Handled();
+    }
+
+    return SCompoundWidget::OnMouseMove(MyGeometry, MouseEvent);
+}
+
+FReply SAIMediaPreviewViewport::OnMouseWheel(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
+{
+    if (!bExpandedMode || !CanUseZoomPan())
+    {
+        return SCompoundWidget::OnMouseWheel(MyGeometry, MouseEvent);
+    }
+
+    const float OldZoom = ExpandedPreviewZoom;
+    const float ZoomDelta = MouseEvent.GetWheelDelta() > 0.f ? 1.15f : (1.f / 1.15f);
+    ExpandedPreviewZoom = FMath::Clamp(ExpandedPreviewZoom * ZoomDelta, 1.0f, 8.0f);
+
+    if (FMath::IsNearlyEqual(ExpandedPreviewZoom, 1.0f))
+    {
+        ResetZoomPan();
+    }
+    else if (!FMath::IsNearlyEqual(OldZoom, ExpandedPreviewZoom))
+    {
+        const FVector2D LocalCursor = MyGeometry.AbsoluteToLocal(MouseEvent.GetScreenSpacePosition());
+        const FVector2D ViewportCenter = MyGeometry.GetLocalSize() * 0.5f;
+        const FVector2D CursorOffset = LocalCursor - ViewportCenter;
+        ExpandedPreviewPan -= CursorOffset * (ExpandedPreviewZoom / OldZoom - 1.0f);
+    }
+
+    return FReply::Handled();
+}
+
 void SAIMediaPreviewViewport::OnMouseEnter(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
     SCompoundWidget::OnMouseEnter(MyGeometry, MouseEvent);
 
-    if (CanPlay())
+    if (!bExpandedMode && CanPlay())
     {
         StartPlayback();
     }
@@ -371,13 +464,9 @@ void SAIMediaPreviewViewport::OnMouseLeave(const FPointerEvent& MouseEvent)
 {
     SCompoundWidget::OnMouseLeave(MouseEvent);
 
-    if (CanPlay())
+    if (!bExpandedMode && CanPlay())
     {
         StopPlayback();
-        if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::Video)
-        {
-            ResetVideoPlayback();
-        }
     }
 }
 
@@ -567,6 +656,7 @@ void SAIMediaPreviewViewport::InvalidatePreviewCache() const
     bStaticPreviewLoadAttempted = false;
     bSequencePreviewLoadAttempted = false;
     bVideoPosterLoadAttempted = false;
+    LastSyncedPreviewFrameIndex = INDEX_NONE;
     CachedStaticPreviewPath.Reset();
     CachedSequenceFramePath.Reset();
     CachedVideoPosterPath.Reset();
@@ -641,10 +731,19 @@ void SAIMediaPreviewViewport::SyncCurrentFrameIndexFromAttribute() const
     if (SequenceFiles.IsEmpty())
     {
         CurrentSequenceFrameIndex = 0;
+        LastSyncedPreviewFrameIndex = INDEX_NONE;
         return;
     }
 
-    CurrentSequenceFrameIndex = FMath::Clamp(PreviewFrameIndexAttr.Get(), 0, SequenceFiles.Num() - 1);
+    const int32 DesiredFrameIndex = FMath::Clamp(PreviewFrameIndexAttr.Get(), 0, SequenceFiles.Num() - 1);
+    if (LastSyncedPreviewFrameIndex == INDEX_NONE || LastSyncedPreviewFrameIndex != DesiredFrameIndex)
+    {
+        CurrentSequenceFrameIndex = DesiredFrameIndex;
+        LastSyncedPreviewFrameIndex = DesiredFrameIndex;
+        return;
+    }
+
+    CurrentSequenceFrameIndex = FMath::Clamp(CurrentSequenceFrameIndex, 0, SequenceFiles.Num() - 1);
 }
 
 void SAIMediaPreviewViewport::EnsureVideoPlaybackObject() const
@@ -744,7 +843,12 @@ void SAIMediaPreviewViewport::EnsureVideoPosterTexture() const
 void SAIMediaPreviewViewport::SyncVideoPreviewBrush() const
 {
     EnsureVideoPosterTexture();
-    if (IsPlaying() && VideoSession.IsValid() && VideoSession->MediaTexture.IsValid())
+    const bool bHasLiveVideoFrame = VideoSession.IsValid()
+        && VideoSession->MediaTexture.IsValid()
+        && VideoSession->MediaPlayer.IsValid()
+        && VideoSession->MediaPlayer->IsReady()
+        && (VideoSession->bVideoPlaybackRequested || VideoSession->bVideoPosterFramePrepared || VideoSession->MediaPlayer->IsPlaying());
+    if (bHasLiveVideoFrame)
     {
         PreviewBrush.SetResourceObject(VideoSession->MediaTexture.Get());
         PreviewBrush.ImageSize = FVector2D(1920.f, 1080.f);
@@ -767,8 +871,16 @@ void SAIMediaPreviewViewport::OpenExpandedPreviewWindow() const
 {
     if (ExpandedWindow.IsValid())
     {
-        ExpandedWindow.Pin()->BringToFront();
-        return;
+        if (TSharedPtr<SWindow> ExistingWindow = ExpandedWindow.Pin())
+        {
+            ExistingWindow->Restore();
+            ExistingWindow->FlashWindow();
+            ExistingWindow->BringToFront(true);
+            return;
+        }
+
+        ExpandedWindow.Reset();
+        ExpandedViewport.Reset();
     }
 
     TSharedRef<SWindow> Window = SNew(SWindow)
@@ -782,13 +894,16 @@ void SAIMediaPreviewViewport::OpenExpandedPreviewWindow() const
         .PreviewHeight(560.f)
         .ShowCaption(true)
         .ShowExpandButton(false)
-        .AutoPlay(IsPlaying())
+        .ShowPlaybackControls(true)
+        .AutoPlay(false)
         .PreviewKind(PreviewKindAttr)
         .PreviewFilePath(PreviewFilePathAttr)
         .PreviewPosterFilePath(PreviewPosterFilePathAttr)
         .OutputPath(OutputPathAttr)
         .PreviewSequenceFiles(PreviewSequenceFilesAttr)
         .PreviewFrameIndex(PreviewFrameIndexAttr)
+        .VideoFrameRate(VideoFrameRateAttr)
+        .VideoDurationSeconds(VideoDurationSecondsAttr)
         .PreviewUpdatedAt(PreviewUpdatedAtAttr)
         .NodeId(NodeIdAttr)
         .OnPreviewFrameIndexChanged(OnPreviewFrameIndexChanged)
@@ -797,6 +912,7 @@ void SAIMediaPreviewViewport::OpenExpandedPreviewWindow() const
     ExpandedWidget->bExpandedMode = true;
     ExpandedWidget->bLoopPlayback = bLoopPlayback;
     ExpandedWidget->VideoSession = VideoSession;
+    ExpandedWidget->ResetZoomPan();
     ExpandedViewport = ExpandedWidget;
     ExpandedWindow = Window;
     Window->SetOnWindowClosed(FOnWindowClosed::CreateSP(this, &SAIMediaPreviewViewport::HandleExpandedWindowClosed));
@@ -808,18 +924,16 @@ void SAIMediaPreviewViewport::OpenExpandedPreviewWindow() const
         .Padding(8.f)
         [
             ExpandedWidget
-        ]
-        + SVerticalBox::Slot()
-        .AutoHeight()
-        .HAlign(HAlign_Right)
-        .Padding(8.f)
-        [
-            SNew(SButton)
-            .Text(FText::FromString(TEXT("Close")))
-            .OnClicked(this, &SAIMediaPreviewViewport::HandleCloseWindowClicked)
         ]);
 
-    FSlateApplication::Get().AddWindow(Window);
+    if (TSharedPtr<SWindow> ParentWindow = FSlateApplication::Get().GetActiveTopLevelWindow())
+    {
+        FSlateApplication::Get().AddWindowAsNativeChild(Window, ParentWindow.ToSharedRef(), true);
+    }
+    else
+    {
+        FSlateApplication::Get().AddWindow(Window, true);
+    }
 }
 
 void SAIMediaPreviewViewport::HandleExpandedWindowClosed(const TSharedRef<SWindow>& ClosedWindow) const
@@ -1090,7 +1204,20 @@ void SAIMediaPreviewViewport::HandlePlaybackSliderChanged(float NewValue) const
             {
                 const double Ratio = FMath::Clamp(static_cast<double>(NewValue), 0.0, 1.0);
                 const FTimespan TargetTime = FTimespan::FromSeconds(Duration.GetTotalSeconds() * Ratio);
+                CurrentVideoFrameIndex = FMath::Max(0, FMath::RoundToInt(TargetTime.GetTotalSeconds() * GetResolvedVideoFrameRate()));
                 VideoSession->MediaPlayer->Seek(TargetTime);
+                BroadcastVideoFrameIndex(false);
+            }
+        }
+        else
+        {
+            const double DurationSeconds = GetResolvedVideoDurationSeconds();
+            const double FrameRate = GetResolvedVideoFrameRate();
+            if (DurationSeconds > 0.0 && FrameRate > 0.0 && OnPreviewFrameIndexChanged.IsBound())
+            {
+                const int32 FrameIndex = FMath::Max(0, FMath::RoundToInt(DurationSeconds * FrameRate * FMath::Clamp(static_cast<double>(NewValue), 0.0, 1.0)));
+                CurrentVideoFrameIndex = FrameIndex;
+                OnPreviewFrameIndexChanged.Execute(FrameIndex);
             }
         }
         break;
@@ -1118,6 +1245,10 @@ void SAIMediaPreviewViewport::HandlePlaybackSliderCaptureEnd() const
     if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::FrameSequence)
     {
         HandleSequenceSliderCaptureEnd();
+    }
+    else if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::Video)
+    {
+        BroadcastVideoFrameIndex(true);
     }
 }
 
@@ -1169,7 +1300,7 @@ EVisibility SAIMediaPreviewViewport::GetPauseButtonVisibility() const
 
 EVisibility SAIMediaPreviewViewport::GetPlaybackControlsVisibility() const
 {
-    return (bExpandedMode && CanPlay()) ? EVisibility::Visible : EVisibility::Collapsed;
+    return ((bExpandedMode || bShowPlaybackControls) && CanPlay()) ? EVisibility::Visible : EVisibility::Collapsed;
 }
 
 EVisibility SAIMediaPreviewViewport::GetExpandButtonVisibility() const
@@ -1251,7 +1382,8 @@ FText SAIMediaPreviewViewport::GetPlaybackStatusText() const
         {
             const FTimespan Time = VideoSession->MediaPlayer->GetTime();
             const FTimespan Duration = VideoSession->MediaPlayer->GetDuration();
-            return FText::FromString(FString::Printf(TEXT("%s / %s"), *FormatPlaybackTimespan(Time), *FormatPlaybackTimespan(Duration)));
+            const int32 FrameIndex = GetCurrentVideoFrameIndex();
+            return FText::FromString(FString::Printf(TEXT("Frame %d  %s / %s"), FrameIndex, *FormatPlaybackTimespan(Time), *FormatPlaybackTimespan(Duration)));
         }
         break;
     default:
@@ -1259,6 +1391,29 @@ FText SAIMediaPreviewViewport::GetPlaybackStatusText() const
     }
 
     return FText::GetEmpty();
+}
+
+TOptional<FSlateRenderTransform> SAIMediaPreviewViewport::GetPreviewImageRenderTransform() const
+{
+    if (!bExpandedMode || !CanUseZoomPan())
+    {
+        return TOptional<FSlateRenderTransform>();
+    }
+
+    return TOptional<FSlateRenderTransform>(FSlateRenderTransform(FScale2D(ExpandedPreviewZoom), ExpandedPreviewPan));
+}
+
+bool SAIMediaPreviewViewport::CanUseZoomPan() const
+{
+    return PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::Image
+        || PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::FrameSequence;
+}
+
+void SAIMediaPreviewViewport::ResetZoomPan() const
+{
+    ExpandedPreviewZoom = 1.0f;
+    ExpandedPreviewPan = FVector2D::ZeroVector;
+    bIsPanningPreview = false;
 }
 
 float SAIMediaPreviewViewport::GetSequenceSliderValue() const
@@ -1296,10 +1451,76 @@ float SAIMediaPreviewViewport::GetPlaybackSliderValue() const
                 return static_cast<float>(VideoSession->MediaPlayer->GetTime().GetTotalSeconds() / Duration.GetTotalSeconds());
             }
         }
+        {
+            const double DurationSeconds = GetResolvedVideoDurationSeconds();
+            const double FrameRate = GetResolvedVideoFrameRate();
+            if (DurationSeconds > 0.0 && FrameRate > 0.0)
+            {
+                const double FrameSeconds = static_cast<double>(FMath::Max(0, PreviewFrameIndexAttr.Get())) / FrameRate;
+                return static_cast<float>(FMath::Clamp(FrameSeconds / DurationSeconds, 0.0, 1.0));
+            }
+        }
         return 0.f;
     default:
         return 0.f;
     }
+}
+
+int32 SAIMediaPreviewViewport::GetCurrentVideoFrameIndex() const
+{
+    const double FrameRate = GetResolvedVideoFrameRate();
+    if (FrameRate <= 0.0)
+    {
+        return FMath::Max(0, PreviewFrameIndexAttr.Get());
+    }
+
+    if (VideoSession.IsValid() && VideoSession->MediaPlayer.IsValid() && VideoSession->MediaPlayer->IsReady())
+    {
+        if (!bIsScrubbingPlayback)
+        {
+            CurrentVideoFrameIndex = FMath::Max(0, FMath::RoundToInt(VideoSession->MediaPlayer->GetTime().GetTotalSeconds() * FrameRate));
+        }
+        return CurrentVideoFrameIndex;
+    }
+
+    if (!bIsScrubbingPlayback)
+    {
+        CurrentVideoFrameIndex = FMath::Max(0, PreviewFrameIndexAttr.Get());
+    }
+    return CurrentVideoFrameIndex;
+}
+
+void SAIMediaPreviewViewport::BroadcastVideoFrameIndex(bool bCommitted) const
+{
+    const int32 FrameIndex = GetCurrentVideoFrameIndex();
+    if (!bCommitted && OnPreviewFrameIndexChanged.IsBound())
+    {
+        OnPreviewFrameIndexChanged.Execute(FrameIndex);
+    }
+    else if (bCommitted && OnPreviewFrameIndexCommitted.IsBound())
+    {
+        OnPreviewFrameIndexCommitted.Execute(FrameIndex);
+    }
+}
+
+double SAIMediaPreviewViewport::GetResolvedVideoFrameRate() const
+{
+    const double FrameRate = VideoFrameRateAttr.Get();
+    return FrameRate > 0.0 ? FrameRate : 24.0;
+}
+
+double SAIMediaPreviewViewport::GetResolvedVideoDurationSeconds() const
+{
+    if (VideoSession.IsValid() && VideoSession->MediaPlayer.IsValid() && VideoSession->MediaPlayer->IsReady())
+    {
+        const FTimespan Duration = VideoSession->MediaPlayer->GetDuration();
+        if (Duration > FTimespan::Zero())
+        {
+            return Duration.GetTotalSeconds();
+        }
+    }
+
+    return FMath::Max(0.0, VideoDurationSecondsAttr.Get());
 }
 
 bool SAIMediaPreviewViewport::CanPlay() const
@@ -1405,19 +1626,11 @@ void SAIMediaPreviewViewport::StopPlayback() const
         VideoSession->bVideoPlaybackRequested = false;
         if (VideoSession->MediaPlayer.IsValid())
         {
-            const FTimespan Duration = VideoSession->MediaPlayer->GetDuration();
-            const FTimespan CurrentTime = VideoSession->MediaPlayer->GetTime();
             VideoSession->MediaPlayer->Pause();
-            if (Duration > FTimespan::Zero())
+            const double FrameRate = GetResolvedVideoFrameRate();
+            if (VideoSession->MediaPlayer->IsReady() && FrameRate > 0.0)
             {
-                if (CurrentTime <= GetSafePlaybackStartTime(Duration))
-                {
-                    VideoSession->MediaPlayer->Seek(GetSafePlaybackStartTime(Duration));
-                }
-                else if (CurrentTime >= GetSafePlaybackResumeTime(Duration))
-                {
-                    VideoSession->MediaPlayer->Seek(GetSafePlaybackResumeTime(Duration));
-                }
+                CurrentVideoFrameIndex = FMath::Max(0, FMath::RoundToInt(VideoSession->MediaPlayer->GetTime().GetTotalSeconds() * FrameRate));
             }
         }
         VideoSession->bVideoPosterFramePrepared = true;
@@ -1425,7 +1638,6 @@ void SAIMediaPreviewViewport::StopPlayback() const
 
     if (PreviewKindAttr.Get() == EAIMediaPreviewMediaKind::FrameSequence)
     {
-        SyncCurrentFrameIndexFromAttribute();
         bSequencePreviewLoadAttempted = false;
         EnsureSequenceFrameLoaded();
         return;

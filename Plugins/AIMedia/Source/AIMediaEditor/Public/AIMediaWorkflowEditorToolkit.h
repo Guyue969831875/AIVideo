@@ -38,11 +38,23 @@ private:
     TSharedRef<class SDockTab> SpawnJobsTab(const class FSpawnTabArgs& Args);
 
     void BindCommands();
+    void CutSelectedNodes();
+    bool CanCutSelectedNodes() const;
+    void CopySelectedNodes();
+    bool CanCopySelectedNodes() const;
+    void DuplicateSelectedNodesToSide();
+    bool CanDuplicateSelectedNodesToSide() const;
+    void PasteNodes();
+    bool CanPasteNodes() const;
+    void DuplicateSelectedNodes();
+    bool CanDuplicateSelectedNodes() const;
     void DeleteSelectedNodes();
     bool CanDeleteSelectedNodes() const;
     void ExtendToolbar();
     void HandleExecuteWorkflow();
     void HandleSelectionChanged(const TSet<UObject*>& NewSelection);
+    void HandleGraphEditorFocused(const TSharedRef<class SGraphEditor>& InFocusedGraphEditor);
+    void HandleGraphNodeSingleClicked(UObject* ClickedObject);
     void RefreshJobs();
     void RebuildJobItems(bool bIncludeHistory);
     void RestoreLatestNodeVisualState();
@@ -53,7 +65,9 @@ private:
     TSharedRef<class ITableRow> GenerateJobRow(TSharedPtr<FAIMediaJob> InJob, const TSharedRef<class STableViewBase>& OwnerTable);
 
     UAIMediaWorkflowAsset* WorkflowAsset;
+    TSharedPtr<FUICommandList> GraphEditorCommands;
     TSharedPtr<SGraphEditor> GraphEditor;
+    TWeakPtr<SGraphEditor> FocusedGraphEditor;
     TSharedPtr<IDetailsView> DetailsView;
     TSharedPtr<class SListView<TSharedPtr<FAIMediaJob>>> JobsListView;
     TArray<TSharedPtr<FAIMediaJob>> JobItems;

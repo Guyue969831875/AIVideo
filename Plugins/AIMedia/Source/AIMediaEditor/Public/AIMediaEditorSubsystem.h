@@ -9,6 +9,7 @@
 
 class UAIMediaGraphNode;
 class UAIMediaComfyNode;
+class UAIMediaImageGenerationNode;
 class UAIMediaRenderNodeBase;
 class UAIMediaWorkflowAsset;
 class UMoviePipelinePIEExecutor;
@@ -26,6 +27,7 @@ enum class EAIMediaExecutionKind : uint8
     Render,
     ComfySubmit,
     ComfyFetch,
+    ImageGeneration,
     ExternalProcess
 };
 
@@ -108,6 +110,10 @@ struct FAIMediaActiveExecution
     float ExpectedTotalWork = 0.f;
     float LastReportedProgressPercent = -1.f;
     double LastProgressUpdateSeconds = 0.0;
+    double AttemptStartedSeconds = 0.0;
+    float AttemptStartProgressPercent = 0.f;
+    int32 CurrentAttempt = 1;
+    int32 MaxAttempts = 1;
     TSharedPtr<IHttpRequest, ESPMode::ThreadSafe> HttpRequest;
     TObjectPtr<UMoviePipelinePIEExecutor> Executor;
     TObjectPtr<UMoviePipelineQueue> RenderQueue;
@@ -184,6 +190,7 @@ private:
     void BeginRenderJob(const FGuid& RunId, const FGuid& JobId, class UAIMediaRenderNodeBase* Node, const FAIMediaExecutionValue& InputValue);
     void BeginComfySubmitJob(const FGuid& RunId, const FGuid& JobId, class UAIMediaComfyNode* Node, const FAIMediaExecutionValue& InputValue);
     void BeginComfyFetchJob(const FGuid& RunId, const FGuid& JobId, class UAIMediaComfyNode* Node, const FAIMediaExecutionValue& InputValue);
+    void BeginImageGenerationJob(const FGuid& RunId, const FGuid& JobId, class UAIMediaImageGenerationNode* Node, const FAIMediaExecutionValue& InputValue);
     void BeginExternalMediaProcess(const FGuid& RunId, const FGuid& JobId, class UAIMediaMediaIONode* Node, const FAIMediaExecutionValue& InputValue);
     void UpdateActiveExecutions(float DeltaTime);
     void QueuePreviewNodeRefresh(UAIMediaWorkflowAsset* WorkflowAsset, UAIMediaGraphNode* PreviewNode, const FString& SourceOutputPath);
@@ -209,4 +216,3 @@ private:
     TArray<FAIMediaDeferredRealtimeExecution> DeferredRealtimeExecutions;
     bool bIsStartingReadyNodes = false;
 };
-

@@ -16,6 +16,12 @@
 #include "Widgets/SWindow.h"
 #include "Widgets/Text/STextBlock.h"
 
+SLATE_IMPLEMENT_WIDGET(SAIMediaCompareThumbnail)
+
+void SAIMediaCompareThumbnail::PrivateRegisterAttributes(FSlateAttributeInitializer&)
+{
+}
+
 void SAIMediaCompareThumbnail::Construct(const FArguments& InArgs)
 {
     LeftPreviewKindAttr = InArgs._LeftPreviewKind;
@@ -68,6 +74,7 @@ void SAIMediaCompareThumbnail::Construct(const FArguments& InArgs)
 
     RefreshTickerHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([this](float)
     {
+        SyncSplitRatioFromAttribute();
         ApplyPendingNodeRefresh();
         return true;
     }));
@@ -75,8 +82,19 @@ void SAIMediaCompareThumbnail::Construct(const FArguments& InArgs)
 
 FOptionalSize SAIMediaCompareThumbnail::GetViewportWidth() const
 {
+    return 150.f;
+}
+
+float SAIMediaCompareThumbnail::GetSideDisplayWidth(bool bLeftSide) const
+{
+    const FSlateBrush* Brush = GetBrushForSide(bLeftSide);
     const float Height = FMath::Max(PreviewHeight, 1.f);
-    return FMath::Clamp(Height * 1.35f, 112.f, 150.f);
+    if (Brush && Brush->GetResourceObject() && Brush->ImageSize.X > 1.f && Brush->ImageSize.Y > 1.f)
+    {
+        return FMath::Clamp((Height * Brush->ImageSize.X) / Brush->ImageSize.Y, 56.f, 180.f);
+    }
+
+    return FMath::Clamp(Height * 0.75f, 56.f, 120.f);
 }
 
 int32 SAIMediaCompareThumbnail::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
@@ -92,38 +110,44 @@ int32 SAIMediaCompareThumbnail::OnPaint(const FPaintArgs& Args, const FGeometry&
         return BaseLayer;
     }
 
-    const FSlateBrush* ReferenceBrush = nullptr;
-    if (LeftPreviewBrush && LeftPreviewBrush->GetResourceObject())
-    {
-        ReferenceBrush = LeftPreviewBrush;
-    }
-    else if (RightPreviewBrush && RightPreviewBrush->GetResourceObject())
-    {
-        ReferenceBrush = RightPreviewBrush;
-    }
-
-    if (!ReferenceBrush || !ReferenceBrush->GetResourceObject())
+    const bool bHasLeft = LeftPreviewBrush && LeftPreviewBrush->GetResourceObject();
+    const bool bHasRight = RightPreviewBrush && RightPreviewBrush->GetResourceObject();
+    if (!bHasLeft && !bHasRight)
     {
         return BaseLayer;
     }
 
-    const FVector2D ReferenceSourceSize(
-        FMath::Max(1.f, ReferenceBrush->ImageSize.X),
-        FMath::Max(1.f, ReferenceBrush->ImageSize.Y));
-    const float ReferenceScale = FMath::Min(LocalSize.X / ReferenceSourceSize.X, LocalSize.Y / ReferenceSourceSize.Y);
-    const FVector2D SharedDrawSize = ReferenceSourceSize * ReferenceScale;
-    const FVector2D SharedDrawOffset(
-        (LocalSize.X - SharedDrawSize.X) * 0.5f,
-        (LocalSize.Y - SharedDrawSize.Y) * 0.5f);
+    const FVector2D DrawArea = LocalSize;
 
-    const auto PaintSharedBrush = [&](const FSlateBrush* Brush, int32 PaintLayer)
+    const auto ComputeDrawRect = [&DrawArea](const FSlateBrush* Brush, FVector2D& OutOffset, FVector2D& OutSize)
     {
         if (!Brush || !Brush->GetResourceObject())
+        {
+            OutOffset = FVector2D::ZeroVector;
+            OutSize = FVector2D::ZeroVector;
+            return;
+        }
+
+        const FVector2D SourceSize(
+            FMath::Max(1.f, Brush->ImageSize.X),
+            FMath::Max(1.f, Brush->ImageSize.Y));
+        const float Scale = FMath::Min(DrawArea.X / SourceSize.X, DrawArea.Y / SourceSize.Y);
+        OutSize = SourceSize * Scale;
+        OutOffset = FVector2D(
+            (DrawArea.X - OutSize.X) * 0.5f,
+            (DrawArea.Y - OutSize.Y) * 0.5f);
+    };
+
+    const auto PaintBrush = [&](const FSlateBrush* Brush, const FVector2D& DrawOffset, const FVector2D& DrawSize, const FGeometry& ClipGeometry, int32 PaintLayer)
+    {
+        if (!Brush || !Brush->GetResourceObject() || DrawSize.X <= 1.f || DrawSize.Y <= 1.f)
         {
             return;
         }
 
-        const FPaintGeometry PaintGeometry = AllottedGeometry.ToPaintGeometry(SharedDrawSize, FSlateLayoutTransform(SharedDrawOffset));
+        OutDrawElements.PushClip(FSlateClippingZone(ClipGeometry));
+
+        const FPaintGeometry PaintGeometry = AllottedGeometry.ToPaintGeometry(DrawSize, FSlateLayoutTransform(DrawOffset));
 
         FSlateDrawElement::MakeBox(
             OutDrawElements,
@@ -137,36 +161,45 @@ int32 SAIMediaCompareThumbnail::OnPaint(const FPaintArgs& Args, const FGeometry&
     };
 
     const float SafeSplitRatio = FMath::Clamp(CurrentSplitRatio, 0.f, 1.f);
-    const float LocalSplitX = SharedDrawSize.X * SafeSplitRatio;
-    const FGeometry LeftClipGeometry = AllottedGeometry.MakeChild(
-        FVector2D(FMath::Max(0.f, LocalSplitX), SharedDrawSize.Y),
-        FSlateLayoutTransform(SharedDrawOffset));
-    const FGeometry RightClipGeometry = AllottedGeometry.MakeChild(
-        FVector2D(FMath::Max(0.f, SharedDrawSize.X - LocalSplitX), SharedDrawSize.Y),
-        FSlateLayoutTransform(SharedDrawOffset + FVector2D(LocalSplitX, 0.f)));
+    const float SplitX = DrawArea.X * SafeSplitRatio;
 
-    if (RightPreviewBrush && RightPreviewBrush->GetResourceObject())
+    FVector2D LeftDrawOffset;
+    FVector2D LeftDrawSize;
+    ComputeDrawRect(LeftPreviewBrush, LeftDrawOffset, LeftDrawSize);
+
+    FVector2D RightDrawOffset;
+    FVector2D RightDrawSize;
+    ComputeDrawRect(RightPreviewBrush, RightDrawOffset, RightDrawSize);
+
+    if (bHasRight)
     {
-        OutDrawElements.PushClip(FSlateClippingZone(RightClipGeometry));
-        PaintSharedBrush(RightPreviewBrush, BaseLayer + 1);
+        const FGeometry RightClipGeometry = AllottedGeometry.MakeChild(
+            FVector2D(FMath::Max(0.f, DrawArea.X - SplitX), DrawArea.Y),
+            FSlateLayoutTransform(FVector2D(SplitX, 0.f)));
+        PaintBrush(RightPreviewBrush, RightDrawOffset, RightDrawSize, RightClipGeometry, BaseLayer + 1);
     }
 
-    if (LeftPreviewBrush && LeftPreviewBrush->GetResourceObject())
+    if (bHasLeft)
     {
-        OutDrawElements.PushClip(FSlateClippingZone(LeftClipGeometry));
-        PaintSharedBrush(LeftPreviewBrush, BaseLayer + 2);
+        const FGeometry LeftClipGeometry = AllottedGeometry.MakeChild(
+            FVector2D(FMath::Max(0.f, SplitX), DrawArea.Y),
+            FSlateLayoutTransform(FVector2D::ZeroVector));
+        PaintBrush(LeftPreviewBrush, LeftDrawOffset, LeftDrawSize, LeftClipGeometry, BaseLayer + 2);
     }
 
-    const FPaintGeometry SplitLineGeometry = AllottedGeometry.ToPaintGeometry(
-        FVector2D(2.f, SharedDrawSize.Y),
-        FSlateLayoutTransform(FVector2D(SharedDrawOffset.X + LocalSplitX - 1.f, SharedDrawOffset.Y)));
-    FSlateDrawElement::MakeBox(
-        OutDrawElements,
-        BaseLayer + 3,
-        SplitLineGeometry,
-        FAppStyle::GetBrush("WhiteBrush"),
-        ESlateDrawEffect::None,
-        FLinearColor::White);
+    if (bHasLeft && bHasRight)
+    {
+        const FPaintGeometry SplitLineGeometry = AllottedGeometry.ToPaintGeometry(
+            FVector2D(2.f, DrawArea.Y),
+            FSlateLayoutTransform(FVector2D(SplitX - 1.f, 0.f)));
+        FSlateDrawElement::MakeBox(
+            OutDrawElements,
+            BaseLayer + 3,
+            SplitLineGeometry,
+            FAppStyle::GetBrush("WhiteBrush"),
+            ESlateDrawEffect::None,
+            FLinearColor::White);
+    }
 
     const FLinearColor FrameColor(0.02f, 0.02f, 0.02f, 0.95f);
     FSlateDrawElement::MakeBox(
@@ -245,6 +278,23 @@ FReply SAIMediaCompareThumbnail::OnMouseButtonDoubleClick(const FGeometry& MyGeo
     }
 
     return FReply::Unhandled();
+}
+
+void SAIMediaCompareThumbnail::SyncSplitRatioFromAttribute()
+{
+    if (bDragging)
+    {
+        return;
+    }
+
+    const float DesiredRatio = FMath::Clamp(SplitRatioAttr.Get(), 0.f, 1.f);
+    if (FMath::IsNearlyEqual(CurrentSplitRatio, DesiredRatio))
+    {
+        return;
+    }
+
+    CurrentSplitRatio = DesiredRatio;
+    Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SAIMediaCompareThumbnail::UpdateSplitFromCursor(const FGeometry& MyGeometry, const FVector2D& ScreenSpacePosition)
@@ -386,8 +436,15 @@ void SAIMediaCompareThumbnail::OpenExpandedPreviewWindow() const
 {
     if (ExpandedWindow.IsValid())
     {
-        ExpandedWindow.Pin()->BringToFront();
-        return;
+        if (TSharedPtr<SWindow> ExistingWindow = ExpandedWindow.Pin())
+        {
+            ExistingWindow->Restore();
+            ExistingWindow->FlashWindow();
+            ExistingWindow->BringToFront(true);
+            return;
+        }
+
+        ExpandedWindow.Reset();
     }
 
     TSharedRef<SWindow> Window = SNew(SWindow)
@@ -413,13 +470,29 @@ void SAIMediaCompareThumbnail::OpenExpandedPreviewWindow() const
             .RightPreviewKind(RightPreviewKindAttr)
             .RightPreviewFilePath(RightPreviewFilePathAttr)
             .RightPreviewSequenceFiles(RightPreviewSequenceFilesAttr)
-            .SplitRatio(TAttribute<float>::CreateLambda([this]()
-            {
-                return CurrentSplitRatio;
-            }))
+            .SplitRatio(SplitRatioAttr)
             .OnSplitChanged(OnSplitChanged)
         ]);
 
     ExpandedWindow = Window;
-    FSlateApplication::Get().AddWindow(Window);
+    Window->SetOnWindowClosed(FOnWindowClosed::CreateSP(this, &SAIMediaCompareThumbnail::HandleExpandedWindowClosed));
+    if (TSharedPtr<SWindow> ParentWindow = FSlateApplication::Get().GetActiveTopLevelWindow())
+    {
+        FSlateApplication::Get().AddWindowAsNativeChild(Window, ParentWindow.ToSharedRef(), true);
+    }
+    else
+    {
+        FSlateApplication::Get().AddWindow(Window, true);
+    }
+}
+
+void SAIMediaCompareThumbnail::HandleExpandedWindowClosed(const TSharedRef<SWindow>& ClosedWindow) const
+{
+    if (ExpandedWindow.IsValid() && ExpandedWindow.Pin() != ClosedWindow)
+    {
+        return;
+    }
+
+    ExpandedWindow.Reset();
+    const_cast<SAIMediaCompareThumbnail*>(this)->Invalidate(EInvalidateWidgetReason::Paint);
 }

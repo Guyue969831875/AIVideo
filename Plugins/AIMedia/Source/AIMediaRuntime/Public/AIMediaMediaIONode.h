@@ -19,10 +19,10 @@ public:
     UPROPERTY(EditAnywhere, Category = "Media IO", meta = (EditCondition = "Operation == EAIMediaMediaIOOperation::ImportSequence", EditConditionHides))
     FDirectoryPath SourceDirectory;
 
-    UPROPERTY(EditAnywhere, Category = "Media IO", meta = (EditCondition = "Operation == EAIMediaMediaIOOperation::ExportImage || Operation == EAIMediaMediaIOOperation::ExportSequence || Operation == EAIMediaMediaIOOperation::EncodeVideo || Operation == EAIMediaMediaIOOperation::DecodeVideo", EditConditionHides))
+    UPROPERTY(EditAnywhere, Category = "Media IO", meta = (EditCondition = "Operation == EAIMediaMediaIOOperation::ExportImage || Operation == EAIMediaMediaIOOperation::ExportSequence || Operation == EAIMediaMediaIOOperation::EncodeVideo || Operation == EAIMediaMediaIOOperation::DecodeVideo || Operation == EAIMediaMediaIOOperation::SnapshotFrame", EditConditionHides))
     FDirectoryPath TargetDirectory;
 
-    UPROPERTY(EditAnywhere, Category = "Media IO", meta = (EditCondition = "Operation == EAIMediaMediaIOOperation::EncodeVideo || Operation == EAIMediaMediaIOOperation::DecodeVideo", EditConditionHides))
+    UPROPERTY(EditAnywhere, Category = "Media IO", meta = (EditCondition = "Operation == EAIMediaMediaIOOperation::EncodeVideo || Operation == EAIMediaMediaIOOperation::DecodeVideo || Operation == EAIMediaMediaIOOperation::SnapshotFrame", EditConditionHides))
     FString OutputFileName = TEXT("output");
 
     UPROPERTY(EditAnywhere, Category = "Media IO", meta = (EditCondition = "Operation == EAIMediaMediaIOOperation::ImportSequence", EditConditionHides))
@@ -30,6 +30,9 @@ public:
 
     UPROPERTY(EditAnywhere, Category = "Media IO|Encode", meta = (EditCondition = "Operation == EAIMediaMediaIOOperation::EncodeVideo", EditConditionHides))
     FAIMediaVideoEncodeSettings VideoEncodeSettings;
+
+    UPROPERTY(EditAnywhere, Category = "Media IO|Snapshot", meta = (EditCondition = "Operation == EAIMediaMediaIOOperation::SnapshotFrame", EditConditionHides, ClampMin = "0", UIMin = "0"))
+    int32 SnapshotFrameIndex = 0;
 
     virtual FText GetDisplayTitle() const override;
     virtual FLinearColor GetDisplayColor() const override;

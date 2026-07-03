@@ -10,6 +10,7 @@ namespace AIMediaMediaIOTemplates
     static const FName EncodeVideo(TEXT("EncodeVideo"));
     static const FName DecodeVideo(TEXT("DecodeVideo"));
     static const FName PreviewMedia(TEXT("PreviewMedia"));
+    static const FName SnapshotFrame(TEXT("SnapshotFrame"));
     static const TCHAR* DefaultExportDirectory = TEXT("Saved/AIMedia/Exports");
 }
 
@@ -31,6 +32,8 @@ FText UAIMediaMediaIONode::GetDisplayTitle() const
         return NSLOCTEXT("AIMedia", "EncodeVideoNodeTitle", "Encode Video");
     case EAIMediaMediaIOOperation::DecodeVideo:
         return NSLOCTEXT("AIMedia", "DecodeVideoNodeTitle", "Decode Video");
+    case EAIMediaMediaIOOperation::SnapshotFrame:
+        return NSLOCTEXT("AIMedia", "SnapshotFrameNodeTitle", "Snapshot Frame");
     case EAIMediaMediaIOOperation::PreviewMedia:
     default:
         return NSLOCTEXT("AIMedia", "PreviewMediaNodeTitle", "Preview Media");
@@ -75,6 +78,10 @@ void UAIMediaMediaIONode::BuildPins()
     case EAIMediaMediaIOOperation::DecodeVideo:
         CreateInputPin(TEXT("Video"), EAIMediaDataType::Video);
         CreateOutputPin(TEXT("Frames"), EAIMediaDataType::FrameSequence);
+        break;
+    case EAIMediaMediaIOOperation::SnapshotFrame:
+        CreateInputPin(TEXT("Source"), EAIMediaDataType::Any);
+        CreateOutputPin(TEXT("Image"), EAIMediaDataType::Image);
         break;
     case EAIMediaMediaIOOperation::PreviewMedia:
     default:
@@ -121,5 +128,11 @@ void UAIMediaMediaIONode::ConfigureFromTemplate(const FName& TemplateName)
     else if (TemplateName == AIMediaMediaIOTemplates::PreviewMedia)
     {
         Operation = EAIMediaMediaIOOperation::PreviewMedia;
+    }
+    else if (TemplateName == AIMediaMediaIOTemplates::SnapshotFrame)
+    {
+        Operation = EAIMediaMediaIOOperation::SnapshotFrame;
+        TargetDirectory.Path = AIMediaMediaIOTemplates::DefaultExportDirectory;
+        OutputFileName = TEXT("snapshot");
     }
 }

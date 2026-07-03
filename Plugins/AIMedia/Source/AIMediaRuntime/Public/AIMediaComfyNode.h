@@ -28,8 +28,14 @@ public:
     UPROPERTY(EditAnywhere, Category = "ComfyUI|Input")
     bool bInjectAbsoluteInputPath = false;
 
+    UPROPERTY(EditAnywhere, Category = "ComfyUI|Input")
+    FString SecondaryInputMediaOverridePath;
+
+    UPROPERTY(EditAnywhere, Category = "ComfyUI|Input")
+    FString SecondaryInputMetadataKey = TEXT("poster_frame_path");
+
     UPROPERTY(EditAnywhere, Category = "ComfyUI")
-    FString ResultSubfolder = TEXT("output");
+    FString ResultSubfolder;
 
     virtual FText GetDisplayTitle() const override;
     virtual FLinearColor GetDisplayColor() const override;
