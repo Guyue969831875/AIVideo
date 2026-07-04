@@ -53,6 +53,50 @@ namespace
     static void MarkNodeConfigurationDirty(UAIMediaGraphNode* Node);
     static void NotifyNodeConfigurationChanged(UAIMediaGraphNode* Node);
 
+    struct FSnapshotSourcePreviewAccessor
+    {
+        TWeakObjectPtr<UAIMediaMediaIONode> MediaNode;
+        mutable bool bHasCachedValue = false;
+        mutable int32 CachedFrameIndex = INDEX_NONE;
+        mutable bool bCachedScrubbing = false;
+        mutable double LastResolveTimeSeconds = -1.0;
+        mutable FAIMediaSnapshotSourcePreview CachedValue;
+
+        const FAIMediaSnapshotSourcePreview& Get() const
+        {
+            const UAIMediaMediaIONode* CurrentMediaNode = MediaNode.Get();
+            if (!CurrentMediaNode || CurrentMediaNode->Operation != EAIMediaMediaIOOperation::SnapshotFrame)
+            {
+                CachedValue = FAIMediaSnapshotSourcePreview{};
+                bHasCachedValue = true;
+                CachedFrameIndex = INDEX_NONE;
+                bCachedScrubbing = false;
+                LastResolveTimeSeconds = FPlatformTime::Seconds();
+                return CachedValue;
+            }
+
+            const int32 RequestedFrameIndex = CurrentMediaNode->SnapshotPreviewFrameIndex;
+            const bool bRequestedScrubbing = CurrentMediaNode->bSnapshotPreviewScrubbing;
+            const double CurrentTimeSeconds = FPlatformTime::Seconds();
+            const bool bShouldRefresh =
+                !bHasCachedValue
+                || CachedFrameIndex != RequestedFrameIndex
+                || bCachedScrubbing != bRequestedScrubbing
+                || (CurrentTimeSeconds - LastResolveTimeSeconds) > 0.05;
+
+            if (bShouldRefresh)
+            {
+                CachedValue = GetSnapshotSourcePreviewData(CurrentMediaNode);
+                bHasCachedValue = true;
+                CachedFrameIndex = RequestedFrameIndex;
+                bCachedScrubbing = bRequestedScrubbing;
+                LastResolveTimeSeconds = CurrentTimeSeconds;
+            }
+
+            return CachedValue;
+        }
+    };
+
     static void SaveWorkflowAssetIfPossible(UAIMediaWorkflowAsset* WorkflowAsset)
     {
         if (!WorkflowAsset)
@@ -177,14 +221,12 @@ namespace
             return;
         }
 
-        const FAIMediaSnapshotSourcePreview SourcePreview = GetSnapshotSourcePreviewData(MediaNode);
         int32 ClampedFrameIndex = FMath::Max(0, NewFrameIndex);
-        if (SourcePreview.PreviewData.Kind == EAIMediaPreviewMediaKind::FrameSequence && !SourcePreview.PreviewData.SequenceFiles.IsEmpty())
-        {
-            ClampedFrameIndex = FMath::Clamp(NewFrameIndex, 0, SourcePreview.PreviewData.SequenceFiles.Num() - 1);
-        }
 
-        if (MediaNode->SnapshotFrameIndex == ClampedFrameIndex && !bPersistToDisk)
+        if (!bPersistToDisk
+            && MediaNode->SnapshotFrameIndex == ClampedFrameIndex
+            && MediaNode->SnapshotPreviewFrameIndex == ClampedFrameIndex
+            && MediaNode->bSnapshotPreviewScrubbing)
         {
             return;
         }
@@ -194,6 +236,13 @@ namespace
             MediaNode->Modify();
         }
         MediaNode->SnapshotFrameIndex = ClampedFrameIndex;
+        MediaNode->SnapshotPreviewFrameIndex = ClampedFrameIndex;
+        MediaNode->bSnapshotPreviewScrubbing = !bPersistToDisk;
+
+        if (!bPersistToDisk)
+        {
+            return;
+        }
 
         if (UAIMediaWorkflowAsset* WorkflowAsset = MediaNode->GetTypedOuter<UAIMediaWorkflowAsset>())
         {
@@ -307,10 +356,56 @@ namespace
 
                 if (AIMediaPreviewResolver::ResolveDisplayPreviewData(WorkflowAsset, SourceNode, Result.PreviewData))
                 {
+                    const FString SourceVideoPath = Result.PreviewData.FilePath;
                     if (const FAIMediaNodeOutputSnapshot* Snapshot = WorkflowAsset->FindNodeOutputSnapshot(SourceNode->NodeGuid))
                     {
                         Result.Metadata = Snapshot->Metadata;
                     }
+
+                    if (Result.PreviewData.Kind == EAIMediaPreviewMediaKind::Video
+                        && GEditor
+                        && !Result.PreviewData.FilePath.IsEmpty())
+                    {
+                        if (UAIMediaEditorSubsystem* Subsystem = GEditor->GetEditorSubsystem<UAIMediaEditorSubsystem>())
+                        {
+                            const TArray<FString> PreviewSequenceFiles = Subsystem->GetOrCreateVideoPreviewSequenceImages(
+                                Result.PreviewData.FilePath,
+                                MediaNode->NodeGuid,
+                                WorkflowAsset->GetPathName());
+                            if (!PreviewSequenceFiles.IsEmpty())
+                            {
+                                Result.PreviewData.Kind = EAIMediaPreviewMediaKind::FrameSequence;
+                                Result.PreviewData.SequenceFiles = PreviewSequenceFiles;
+                                const int32 SelectedFrameIndex = FMath::Clamp(
+                                    MediaNode->SnapshotPreviewFrameIndex >= 0 ? MediaNode->SnapshotPreviewFrameIndex : MediaNode->SnapshotFrameIndex,
+                                    0,
+                                    PreviewSequenceFiles.Num() - 1);
+                                Result.PreviewData.FrameIndex = SelectedFrameIndex;
+                                Result.PreviewData.FilePath = PreviewSequenceFiles[SelectedFrameIndex];
+                            }
+
+                            const bool bHasInteractivePreviewRequest = MediaNode->SnapshotPreviewFrameIndex >= 0;
+                            if (bHasInteractivePreviewRequest && !MediaNode->bSnapshotPreviewScrubbing)
+                            {
+                                const int32 PreviewFrameIndex = MediaNode->SnapshotPreviewFrameIndex;
+                                const FString FramePreviewPath = Subsystem->GetOrCreateVideoFramePreviewImage(
+                                    SourceVideoPath,
+                                    PreviewFrameIndex,
+                                    false,
+                                    MediaNode->NodeGuid,
+                                    WorkflowAsset->GetPathName());
+                                if (!FramePreviewPath.IsEmpty())
+                                {
+                                    Result.PreviewData.PosterFilePath = FramePreviewPath;
+                                }
+                                else
+                                {
+                                    Result.PreviewData.PosterFilePath.Reset();
+                                }
+                            }
+                        }
+                    }
+
                     return Result;
                 }
             }
@@ -407,6 +502,10 @@ void SAIMediaGraphNode::Construct(const FArguments& InArgs, UAIMediaGraphNode* I
 
 void SAIMediaGraphNode::UpdateGraphNode()
 {
+    TWeakObjectPtr<UAIMediaMediaIONode> SnapshotMediaNode = GetMediaIONode();
+    const TSharedRef<FSnapshotSourcePreviewAccessor> SnapshotPreviewAccessor = MakeShared<FSnapshotSourcePreviewAccessor>();
+    SnapshotPreviewAccessor->MediaNode = SnapshotMediaNode;
+
     InputPins.Empty();
     OutputPins.Empty();
     LeftNodeBox.Reset();
@@ -1034,88 +1133,90 @@ void SAIMediaGraphNode::UpdateGraphNode()
                         .ShowExpandButton(false)
                         .ShowPlaybackControls(true)
                         .FrameSelectionOnly(true)
-                        .PreviewKind(TAttribute<EAIMediaPreviewMediaKind>::CreateLambda([this]()
+                        .PreviewKind(TAttribute<EAIMediaPreviewMediaKind>::CreateLambda([SnapshotMediaNode, SnapshotPreviewAccessor]()
                         {
-                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (const UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
-                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.Kind;
+                                return SnapshotPreviewAccessor->Get().PreviewData.Kind;
                             }
                             return EAIMediaPreviewMediaKind::None;
                         }))
-                        .PreviewFilePath(TAttribute<FString>::CreateLambda([this]()
+                        .PreviewFilePath(TAttribute<FString>::CreateLambda([SnapshotMediaNode, SnapshotPreviewAccessor]()
                         {
-                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (const UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
-                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.FilePath;
+                                return SnapshotPreviewAccessor->Get().PreviewData.FilePath;
                             }
                             return FString();
                         }))
-                        .PreviewPosterFilePath(TAttribute<FString>::CreateLambda([this]()
+                        .PreviewPosterFilePath(TAttribute<FString>::CreateLambda([SnapshotMediaNode, SnapshotPreviewAccessor]()
                         {
-                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (const UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
-                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.PosterFilePath;
+                                return SnapshotPreviewAccessor->Get().PreviewData.PosterFilePath;
                             }
                             return FString();
                         }))
-                        .OutputPath(TAttribute<FString>::CreateLambda([this]()
+                        .OutputPath(TAttribute<FString>::CreateLambda([SnapshotMediaNode, SnapshotPreviewAccessor]()
                         {
-                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (const UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
-                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.OutputPath;
+                                return SnapshotPreviewAccessor->Get().PreviewData.OutputPath;
                             }
                             return FString();
                         }))
-                        .PreviewSequenceFiles(TAttribute<TArray<FString>>::CreateLambda([this]()
+                        .PreviewSequenceFiles(TAttribute<TArray<FString>>::CreateLambda([SnapshotMediaNode, SnapshotPreviewAccessor]()
                         {
-                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (const UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
-                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.SequenceFiles;
+                                return SnapshotPreviewAccessor->Get().PreviewData.SequenceFiles;
                             }
                             return TArray<FString>{};
                         }))
-                        .PreviewFrameIndex(TAttribute<int32>::CreateLambda([this]()
+                        .PreviewFrameIndex(TAttribute<int32>::CreateLambda([SnapshotMediaNode]()
                         {
-                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (const UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
                                 return FMath::Max(0, MediaNode->SnapshotFrameIndex);
                             }
                             return 0;
                         }))
-                        .VideoFrameRate(TAttribute<double>::CreateLambda([this]()
+                        .VideoFrameRate(TAttribute<double>::CreateLambda([SnapshotMediaNode, SnapshotPreviewAccessor]()
                         {
-                            return GetSnapshotSourceMetadataDouble(GetMediaIONode(), TEXT("frame_rate"));
+                            double Value = 0.0;
+                            return TryParseMetadataDouble(SnapshotPreviewAccessor->Get().Metadata, TEXT("frame_rate"), Value) ? Value : 0.0;
                         }))
-                        .VideoDurationSeconds(TAttribute<double>::CreateLambda([this]()
+                        .VideoDurationSeconds(TAttribute<double>::CreateLambda([SnapshotMediaNode, SnapshotPreviewAccessor]()
                         {
-                            return GetSnapshotSourceMetadataDouble(GetMediaIONode(), TEXT("duration_seconds"));
+                            double Value = 0.0;
+                            return TryParseMetadataDouble(SnapshotPreviewAccessor->Get().Metadata, TEXT("duration_seconds"), Value) ? Value : 0.0;
                         }))
-                        .PreviewUpdatedAt(TAttribute<FDateTime>::CreateLambda([this]()
+                        .PreviewUpdatedAt(TAttribute<FDateTime>::CreateLambda([SnapshotMediaNode, SnapshotPreviewAccessor]()
                         {
-                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (const UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
-                                return GetSnapshotSourcePreviewData(MediaNode).PreviewData.UpdatedAt;
+                                return SnapshotPreviewAccessor->Get().PreviewData.UpdatedAt;
                             }
                             return FDateTime::MinValue();
                         }))
-                        .NodeId(TAttribute<FGuid>::CreateLambda([this]()
+                        .NodeId(TAttribute<FGuid>::CreateLambda([SnapshotMediaNode]()
                         {
-                            if (const UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (const UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
                                 return MediaNode->NodeGuid;
                             }
                             return FGuid();
                         }))
-                        .OnPreviewFrameIndexChanged(FAIMediaOnPreviewFrameIndexChanged::CreateLambda([this](int32 NewFrameIndex)
+                        .OnPreviewFrameIndexChanged(FAIMediaOnPreviewFrameIndexChanged::CreateLambda([SnapshotMediaNode](int32 NewFrameIndex)
                         {
-                            if (UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
                                 UpdateSnapshotFrameSelection(MediaNode, NewFrameIndex, false);
                             }
                         }))
-                        .OnPreviewFrameIndexCommitted(FAIMediaOnPreviewFrameIndexCommitted::CreateLambda([this](int32 NewFrameIndex)
+                        .OnPreviewFrameIndexCommitted(FAIMediaOnPreviewFrameIndexCommitted::CreateLambda([SnapshotMediaNode](int32 NewFrameIndex)
                         {
-                            if (UAIMediaMediaIONode* MediaNode = GetMediaIONode())
+                            if (UAIMediaMediaIONode* MediaNode = SnapshotMediaNode.Get())
                             {
                                 UpdateSnapshotFrameSelection(MediaNode, NewFrameIndex, true);
                             }
@@ -1497,9 +1598,7 @@ EVisibility SAIMediaGraphNode::GetSnapshotSelectorVisibility() const
         return EVisibility::Collapsed;
     }
 
-    return GetSnapshotSourcePreviewData(MediaNode).PreviewData.HasAnyData()
-        ? EVisibility::Visible
-        : EVisibility::Collapsed;
+    return EVisibility::Visible;
 }
 
 EVisibility SAIMediaGraphNode::GetRunButtonVisibility() const

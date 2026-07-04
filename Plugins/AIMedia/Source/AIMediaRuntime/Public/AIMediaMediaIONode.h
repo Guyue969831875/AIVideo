@@ -34,6 +34,12 @@ public:
     UPROPERTY(EditAnywhere, Category = "Media IO|Snapshot", meta = (EditCondition = "Operation == EAIMediaMediaIOOperation::SnapshotFrame", EditConditionHides, ClampMin = "0", UIMin = "0"))
     int32 SnapshotFrameIndex = 0;
 
+    UPROPERTY(Transient)
+    bool bSnapshotPreviewScrubbing = false;
+
+    UPROPERTY(Transient)
+    int32 SnapshotPreviewFrameIndex = INDEX_NONE;
+
     virtual FText GetDisplayTitle() const override;
     virtual FLinearColor GetDisplayColor() const override;
     virtual bool IsRealtimeNode() const override;

@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "AIMediaTypes.h"
+#include "HAL/CriticalSection.h"
 #include "HAL/PlatformProcess.h"
 #include "Http.h"
 #include "EditorSubsystem.h"
@@ -143,6 +144,9 @@ class AIMEDIAEDITOR_API UAIMediaEditorSubsystem : public UEditorSubsystem
 public:
     virtual void Initialize(FSubsystemCollectionBase& Collection) override;
     virtual void Deinitialize() override;
+    TArray<FString> GetOrCreateVideoPreviewSequenceImages(const FString& VideoPath, const FGuid& RequestingNodeId = FGuid(), const FString& WorkflowPath = FString());
+    FString GetOrCreateVideoFramePreviewImage(const FString& VideoPath, int32 FrameIndex, bool bLowQuality, const FGuid& RequestingNodeId = FGuid(), const FString& WorkflowPath = FString());
+    void ClearSnapshotFramePreviewCache(const FGuid& NodeId);
 
     UFUNCTION(BlueprintCallable, Category = "AI Media Workflow")
     void ExecuteWorkflow(UAIMediaWorkflowAsset* WorkflowAsset);
@@ -215,5 +219,9 @@ private:
     TArray<struct FAIMediaActiveExecution> ActiveExecutions;
     TArray<FAIMediaPendingPreviewRefresh> PendingPreviewRefreshes;
     TArray<FAIMediaDeferredRealtimeExecution> DeferredRealtimeExecutions;
+    FCriticalSection VideoFramePreviewRequestMutex;
+    TSet<FString> PendingVideoFramePreviewKeys;
+    TSet<FString> PendingVideoPreviewSequenceKeys;
+    TMap<FGuid, int32> SnapshotPreviewCacheGenerations;
     bool bIsStartingReadyNodes = false;
 };

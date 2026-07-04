@@ -802,6 +802,21 @@ void SAIMediaPreviewViewport::EnsureSequenceFrameLoaded() const
         return;
     }
 
+    const FString PosterPath = PreviewPosterFilePathAttr.Get();
+    if (bFrameSelectionOnly && !bIsScrubbingPlayback && !PosterPath.IsEmpty())
+    {
+        EnsureVideoPosterTexture();
+        if (VideoPosterTexture.IsValid())
+        {
+            PreviewBrush.SetResourceObject(VideoPosterTexture.Get());
+            PreviewBrush.ImageSize = FVector2D(
+                FMath::Max(1, VideoPosterTexture->GetSizeX()),
+                FMath::Max(1, VideoPosterTexture->GetSizeY()));
+            PreviewBrush.DrawAs = ESlateBrushDrawType::Image;
+            return;
+        }
+    }
+
     const int32 SafeIndex = FMath::Clamp(CurrentSequenceFrameIndex, 0, SequenceFiles.Num() - 1);
     const FString DesiredFramePath = SequenceFiles[SafeIndex];
     if (DesiredFramePath == CachedSequenceFramePath)
@@ -950,12 +965,16 @@ void SAIMediaPreviewViewport::EnsureVideoPlaybackObject() const
         else
         {
             VideoSession->bSelectionFrameOpenRequested = false;
-            const double FrameRate = GetResolvedVideoFrameRate();
-            const double TargetSeconds = FrameRate > 0.0
-                ? static_cast<double>(TargetFrameIndex) / FrameRate
-                : 0.0;
-            VideoSession->MediaPlayer->Seek(FTimespan::FromSeconds(FMath::Max(0.0, TargetSeconds)));
-            VideoSession->MediaPlayer->Pause();
+            if (VideoSession->LastSelectionPreviewFrameIndex != TargetFrameIndex)
+            {
+                const double FrameRate = GetResolvedVideoFrameRate();
+                const double TargetSeconds = FrameRate > 0.0
+                    ? static_cast<double>(TargetFrameIndex) / FrameRate
+                    : 0.0;
+                VideoSession->MediaPlayer->Seek(FTimespan::FromSeconds(FMath::Max(0.0, TargetSeconds)));
+                VideoSession->MediaPlayer->Pause();
+                VideoSession->LastSelectionPreviewFrameIndex = TargetFrameIndex;
+            }
             VideoSession->bVideoPlaybackRequested = false;
             VideoSession->bPendingPlayOnMediaOpen = false;
             VideoSession->bPendingPlayAfterSeek = false;
@@ -971,6 +990,9 @@ void SAIMediaPreviewViewport::EnsureVideoPosterTexture() const
     const FString PosterPath = PreviewPosterFilePathAttr.Get();
     if (PosterPath.IsEmpty() || !FPaths::FileExists(PosterPath))
     {
+        CachedVideoPosterPath = PosterPath;
+        ReleasePreviewTexture(VideoPosterTexture);
+        bVideoPosterLoadAttempted = false;
         return;
     }
 
@@ -996,6 +1018,14 @@ void SAIMediaPreviewViewport::EnsureVideoPosterTexture() const
 void SAIMediaPreviewViewport::SyncVideoPreviewBrush() const
 {
     EnsureVideoPosterTexture();
+    if (bFrameSelectionOnly && !bIsScrubbingPlayback && VideoPosterTexture.IsValid())
+    {
+        PreviewBrush.SetResourceObject(VideoPosterTexture.Get());
+        PreviewBrush.ImageSize = FVector2D(FMath::Max(1, VideoPosterTexture->GetSizeX()), FMath::Max(1, VideoPosterTexture->GetSizeY()));
+        PreviewBrush.DrawAs = ESlateBrushDrawType::Image;
+        return;
+    }
+
     const bool bHasLiveVideoFrame = VideoSession.IsValid()
         && VideoSession->MediaTexture.IsValid()
         && VideoSession->MediaPlayer.IsValid()
@@ -1409,6 +1439,20 @@ void SAIMediaPreviewViewport::HandlePlaybackSliderChanged(float NewValue) const
                     0,
                     FMath::Max(0, TotalFrames - 1));
                 CurrentVideoFrameIndex = FrameIndex;
+                EnsureVideoPlaybackObject();
+                if (VideoSession.IsValid() && VideoSession->MediaPlayer.IsValid() && VideoSession->MediaPlayer->IsReady())
+                {
+                    if (VideoSession->LastSelectionPreviewFrameIndex != FrameIndex)
+                    {
+                        const double FrameRate = GetResolvedVideoFrameRate();
+                        const double TargetSeconds = FrameRate > 0.0
+                            ? static_cast<double>(FrameIndex) / FrameRate
+                            : 0.0;
+                        VideoSession->MediaPlayer->Seek(FTimespan::FromSeconds(FMath::Max(0.0, TargetSeconds)));
+                        VideoSession->MediaPlayer->Pause();
+                        VideoSession->LastSelectionPreviewFrameIndex = FrameIndex;
+                    }
+                }
                 if (OnPreviewFrameIndexChanged.IsBound())
                 {
                     OnPreviewFrameIndexChanged.Execute(FrameIndex);

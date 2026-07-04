@@ -876,6 +876,17 @@ void FAIMediaWorkflowEditorToolkit::DeleteSelectedNodes()
 
         if (UAIMediaGraphNode* AIMediaNode = Cast<UAIMediaGraphNode>(GraphNode))
         {
+            if (const UAIMediaMediaIONode* MediaNode = Cast<UAIMediaMediaIONode>(AIMediaNode))
+            {
+                if (MediaNode->Operation == EAIMediaMediaIOOperation::SnapshotFrame && GEditor)
+                {
+                    if (UAIMediaEditorSubsystem* Subsystem = GEditor->GetEditorSubsystem<UAIMediaEditorSubsystem>())
+                    {
+                        Subsystem->ClearSnapshotFramePreviewCache(MediaNode->NodeGuid);
+                    }
+                }
+            }
+
             WorkflowAsset->RemoveNode(AIMediaNode);
             continue;
         }
@@ -1196,7 +1207,7 @@ void FAIMediaWorkflowEditorToolkit::HandleJobsChanged()
     }
 }
 
-void FAIMediaWorkflowEditorToolkit::HandleNodeRefreshRequested(const FAIMediaNodeRefreshNotification&)
+void FAIMediaWorkflowEditorToolkit::HandleNodeRefreshRequested(const FAIMediaNodeRefreshNotification& Notification)
 {
     RebuildJobItems(true);
 
@@ -1205,7 +1216,14 @@ void FAIMediaWorkflowEditorToolkit::HandleNodeRefreshRequested(const FAIMediaNod
         JobsListView->RequestListRefresh();
     }
 
-    RestoreLatestNodeVisualState();
+    const bool bShouldPreserveLiveRealtimeState =
+        Notification.Status == EAIMediaNodeExecutionStatus::Queued
+        || Notification.Status == EAIMediaNodeExecutionStatus::Running;
+
+    if (!bShouldPreserveLiveRealtimeState)
+    {
+        RestoreLatestNodeVisualState();
+    }
 
     if (GraphEditor.IsValid())
     {

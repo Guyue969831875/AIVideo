@@ -165,6 +165,16 @@ void UAIMediaGraphNode::PinConnectionListChanged(UEdGraphPin* Pin)
             ClearPreviewState();
             bStateChanged = true;
         }
+        else if (MediaNode->Operation == EAIMediaMediaIOOperation::SnapshotFrame && Pin->PinName == TEXT("Source"))
+        {
+            if (UAIMediaMediaIONode* MutableMediaNode = Cast<UAIMediaMediaIONode>(this))
+            {
+                MutableMediaNode->SnapshotPreviewFrameIndex = INDEX_NONE;
+                MutableMediaNode->bSnapshotPreviewScrubbing = false;
+            }
+            ClearPreviewState();
+            bStateChanged = true;
+        }
     }
 
     if (bStateChanged)

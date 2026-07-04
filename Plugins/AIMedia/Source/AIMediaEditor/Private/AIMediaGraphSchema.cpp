@@ -6,6 +6,8 @@
 #include "AIMediaMediaIONode.h"
 #include "AIMediaRenderNode.h"
 #include "AIMediaUtilityNode.h"
+#include "AIMediaEditorSubsystem.h"
+#include "Editor.h"
 #include "EdGraph/EdGraph.h"
 #include "Framework/Commands/GenericCommands.h"
 #include "ToolMenu.h"
@@ -35,6 +37,43 @@ namespace
         }
 
         return IsImageGenerationSourcePin(Pin);
+    }
+
+    static void ClearSnapshotPreviewCacheIfSourceDisconnected(const UEdGraphPin* Pin)
+    {
+        const UAIMediaMediaIONode* MediaNode = Pin ? Cast<UAIMediaMediaIONode>(Pin->GetOwningNode()) : nullptr;
+        if (!MediaNode
+            || MediaNode->Operation != EAIMediaMediaIOOperation::SnapshotFrame
+            || Pin->Direction != EGPD_Input
+            || Pin->PinName != TEXT("Source")
+            || Pin->LinkedTo.Num() > 0
+            || !MediaNode->NodeGuid.IsValid()
+            || !GEditor)
+        {
+            return;
+        }
+
+        if (UAIMediaEditorSubsystem* Subsystem = GEditor->GetEditorSubsystem<UAIMediaEditorSubsystem>())
+        {
+            Subsystem->ClearSnapshotFramePreviewCache(MediaNode->NodeGuid);
+        }
+    }
+
+    static void ClearSnapshotPreviewCacheForNode(const UEdGraphNode* Node)
+    {
+        const UAIMediaMediaIONode* MediaNode = Cast<UAIMediaMediaIONode>(Node);
+        if (!MediaNode
+            || MediaNode->Operation != EAIMediaMediaIOOperation::SnapshotFrame
+            || !MediaNode->NodeGuid.IsValid()
+            || !GEditor)
+        {
+            return;
+        }
+
+        if (UAIMediaEditorSubsystem* Subsystem = GEditor->GetEditorSubsystem<UAIMediaEditorSubsystem>())
+        {
+            Subsystem->ClearSnapshotFramePreviewCache(MediaNode->NodeGuid);
+        }
     }
 
     static EAIMediaDataType ResolveEffectiveOutputDataType(const UEdGraphPin* Pin, TSet<const UEdGraphPin*>& VisitedPins)
@@ -243,6 +282,25 @@ bool UAIMediaGraphSchema::TryCreateConnection(UEdGraphPin* A, UEdGraphPin* B) co
     }
 
     return Super::TryCreateConnection(A, B);
+}
+
+void UAIMediaGraphSchema::BreakNodeLinks(UEdGraphNode& TargetNode) const
+{
+    Super::BreakNodeLinks(TargetNode);
+    ClearSnapshotPreviewCacheForNode(&TargetNode);
+}
+
+void UAIMediaGraphSchema::BreakPinLinks(UEdGraphPin& TargetPin, bool bSendsNodeNotification) const
+{
+    Super::BreakPinLinks(TargetPin, bSendsNodeNotification);
+    ClearSnapshotPreviewCacheIfSourceDisconnected(&TargetPin);
+}
+
+void UAIMediaGraphSchema::BreakSinglePinLink(UEdGraphPin* SourcePin, UEdGraphPin* TargetPin) const
+{
+    Super::BreakSinglePinLink(SourcePin, TargetPin);
+    ClearSnapshotPreviewCacheIfSourceDisconnected(SourcePin);
+    ClearSnapshotPreviewCacheIfSourceDisconnected(TargetPin);
 }
 
 FLinearColor UAIMediaGraphSchema::GetPinTypeColor(const FEdGraphPinType& PinType) const

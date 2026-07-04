@@ -28,6 +28,7 @@
 #include "MovieScene.h"
 #include "Misc/PackageName.h"
 #include "Misc/DefaultValueHelper.h"
+#include "Async/Async.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "EdGraph/EdGraph.h"
@@ -35,6 +36,172 @@
 
 namespace
 {
+    FString BuildSnapshotPreviewCacheKey(const FString& VideoPath, int32 FrameIndex, bool bLowQuality)
+    {
+        return FString::Printf(TEXT("%08x_%d_%s"), GetTypeHash(VideoPath), FMath::Max(0, FrameIndex), bLowQuality ? TEXT("lq") : TEXT("hq"));
+    }
+
+    FString BuildSnapshotPreviewPendingKey(const FGuid& NodeId, const FString& CacheKey)
+    {
+        return FString::Printf(
+            TEXT("%s_%s"),
+            NodeId.IsValid() ? *NodeId.ToString(EGuidFormats::Digits) : TEXT("Shared"),
+            *CacheKey);
+    }
+
+    FString BuildSnapshotPreviewNodeDirectory(const FString& BaseCacheDirectory, const FGuid& NodeId)
+    {
+        return BaseCacheDirectory / (NodeId.IsValid() ? NodeId.ToString(EGuidFormats::Digits) : TEXT("Shared"));
+    }
+
+    FString BuildSnapshotPreviewSequenceDirectory(const FString& NodeCacheDirectory, const FString& VideoPath)
+    {
+        return NodeCacheDirectory / FString::Printf(TEXT("seq_%08x"), GetTypeHash(VideoPath));
+    }
+
+    FString BuildSnapshotPreviewSequencePendingKey(const FGuid& NodeId, const FString& VideoPath)
+    {
+        return BuildSnapshotPreviewPendingKey(
+            NodeId,
+            FString::Printf(TEXT("seq_%08x"), GetTypeHash(VideoPath)));
+    }
+
+    FString BuildFFmpegPreviewSequenceArguments(const FString& SourceVideoPath, const FString& ProgressFilePath, const FString& OutputPattern)
+    {
+        FString EscapedSourceVideoPath = SourceVideoPath;
+        EscapedSourceVideoPath.ReplaceInline(TEXT("\""), TEXT("\\\""));
+        FString EscapedProgressFilePath = ProgressFilePath;
+        EscapedProgressFilePath.ReplaceInline(TEXT("\""), TEXT("\\\""));
+        FString EscapedOutputPattern = OutputPattern;
+        EscapedOutputPattern.ReplaceInline(TEXT("\""), TEXT("\\\""));
+
+        return FString::Printf(
+            TEXT("-y -i \"%s\" -vf \"scale='min(512,iw)':-2\" -q:v 4 -progress \"%s\" -nostats \"%s\""),
+            *EscapedSourceVideoPath,
+            *EscapedProgressFilePath,
+            *EscapedOutputPattern);
+    }
+
+    TArray<FString> CollectSnapshotPreviewSequenceFiles(const FString& SequenceDirectory)
+    {
+        TArray<FString> FileNames;
+        IFileManager::Get().FindFiles(FileNames, *(SequenceDirectory / TEXT("frame_*.jpg")), true, false);
+        FileNames.Sort();
+
+        TArray<FString> AbsolutePaths;
+        AbsolutePaths.Reserve(FileNames.Num());
+        for (const FString& FileName : FileNames)
+        {
+            AbsolutePaths.Add(SequenceDirectory / FileName);
+        }
+
+        return AbsolutePaths;
+    }
+
+    bool TryReadFFmpegPreviewSequenceProgress(const FString& ProgressFilePath, float& OutPercent)
+    {
+        FString ProgressContents;
+        if (!FFileHelper::LoadFileToString(ProgressContents, *ProgressFilePath))
+        {
+            return false;
+        }
+
+        int64 FrameCount = 0;
+        bool bHasFrameCount = false;
+        TArray<FString> Lines;
+        ProgressContents.ParseIntoArrayLines(Lines, true);
+        for (const FString& Line : Lines)
+        {
+            FString Key;
+            FString Value;
+            if (!Line.Split(TEXT("="), &Key, &Value))
+            {
+                continue;
+            }
+
+            if (Key == TEXT("frame"))
+            {
+                bHasFrameCount = LexTryParseString(FrameCount, *Value);
+            }
+        }
+
+        if (!bHasFrameCount)
+        {
+            return false;
+        }
+
+        OutPercent = FMath::Clamp(static_cast<float>(FrameCount) / 120.f, 0.f, 95.f);
+        return true;
+    }
+
+    static UAIMediaGraphNode* FindWorkflowNodeById(const FString& WorkflowPath, const FGuid& NodeId)
+    {
+        if (WorkflowPath.IsEmpty() || !NodeId.IsValid())
+        {
+            return nullptr;
+        }
+
+        UAIMediaWorkflowAsset* WorkflowAsset = FindObject<UAIMediaWorkflowAsset>(nullptr, *WorkflowPath);
+        if (!WorkflowAsset)
+        {
+            WorkflowAsset = LoadObject<UAIMediaWorkflowAsset>(nullptr, *WorkflowPath);
+        }
+
+        if (!WorkflowAsset)
+        {
+            return nullptr;
+        }
+
+        for (UAIMediaGraphNode* Node : WorkflowAsset->GetNodes())
+        {
+            if (Node && Node->NodeGuid == NodeId)
+            {
+                return Node;
+            }
+        }
+
+        return nullptr;
+    }
+
+    static void ApplySnapshotPreviewCacheProgress(
+        const FString& WorkflowPath,
+        const FGuid& NodeId,
+        EAIMediaNodeExecutionStatus Status,
+        float ProgressPercent,
+        const FString& StageText,
+        const FString& StatusText)
+    {
+        UAIMediaGraphNode* Node = FindWorkflowNodeById(WorkflowPath, NodeId);
+        if (!Node)
+        {
+            return;
+        }
+
+        const UAIMediaMediaIONode* MediaNode = Cast<UAIMediaMediaIONode>(Node);
+        if (!MediaNode || MediaNode->Operation != EAIMediaMediaIOOperation::SnapshotFrame)
+        {
+            return;
+        }
+
+        FAIMediaNodeProgressInfo ProgressInfo = Node->ProgressInfo;
+        ProgressInfo.Status = Status;
+        ProgressInfo.ProgressPercent = FMath::Clamp(ProgressPercent, 0.f, 100.f);
+        ProgressInfo.CurrentStage = StageText;
+        ProgressInfo.StatusText = StatusText;
+        ProgressInfo.ErrorMessage.Reset();
+        if (!ProgressInfo.StartedAt.GetTicks())
+        {
+            ProgressInfo.StartedAt = FDateTime::UtcNow();
+        }
+        ProgressInfo.UpdatedAt = FDateTime::UtcNow();
+        Node->ApplyProgress(ProgressInfo);
+
+        if (UEdGraph* Graph = Node->GetGraph())
+        {
+            Graph->NotifyGraphChanged();
+        }
+    }
+
     TSharedPtr<FJsonObject> ParseJsonObject(const FString& JsonString);
 
     struct FAIMediaImageReferenceInput
@@ -1451,6 +1618,16 @@ namespace
             *EscapeProcessArg(OutputPath));
     }
 
+    FString BuildFFmpegPreviewSnapshotArguments(const FString& SourceVideoPath, int32 FrameIndex, const FString& ProgressFilePath, const FString& OutputPath)
+    {
+        return FString::Printf(
+            TEXT("-y -i %s -vf \"select=eq(n\\,%d),scale='min(512,iw)':-2\" -frames:v 1 -q:v 4 -progress %s -nostats %s"),
+            *EscapeProcessArg(SourceVideoPath),
+            FMath::Max(0, FrameIndex),
+            *EscapeProcessArg(ProgressFilePath),
+            *EscapeProcessArg(OutputPath));
+    }
+
     FString EscapeProcessArg(const FString& Value)
     {
         FString Escaped = Value;
@@ -2195,6 +2372,377 @@ namespace
 
         Current->SetField(Segments.Last(), MakeJsonValueFromString(Value));
     }
+}
+
+FString UAIMediaEditorSubsystem::GetOrCreateVideoFramePreviewImage(const FString& VideoPath, int32 FrameIndex, bool bLowQuality, const FGuid& RequestingNodeId, const FString& WorkflowPath)
+{
+    const FString FFmpegExecutable = ResolveFFmpegExecutablePath(false);
+    if (FFmpegExecutable.IsEmpty() || VideoPath.IsEmpty() || !FPaths::FileExists(FFmpegExecutable) || !FPaths::FileExists(VideoPath))
+    {
+        return FString();
+    }
+
+    const UAIMediaEditorSettings* Settings = GetDefault<UAIMediaEditorSettings>();
+    const FString CacheDirectory = BuildSnapshotPreviewNodeDirectory(
+        ResolveProjectRelativeDirectory(Settings->ExportDirectory) / TEXT("_SnapshotPreviewCache"),
+        RequestingNodeId);
+    IFileManager::Get().MakeDirectory(*CacheDirectory, true);
+
+    const FString CacheKey = BuildSnapshotPreviewCacheKey(VideoPath, FrameIndex, bLowQuality);
+    const FString PendingKey = BuildSnapshotPreviewPendingKey(RequestingNodeId, CacheKey);
+    const FString PreviewPath = CacheDirectory / FString::Printf(TEXT("%s.%s"), *CacheKey, bLowQuality ? TEXT("jpg") : TEXT("png"));
+    const FString ProgressPath = CacheDirectory / FString::Printf(TEXT("%s.progress"), *CacheKey);
+    const FString LowQualityFallbackPath = CacheDirectory / FString::Printf(
+        TEXT("%s.jpg"),
+        *BuildSnapshotPreviewCacheKey(VideoPath, FrameIndex, true));
+
+    if (FPaths::FileExists(PreviewPath))
+    {
+        return PreviewPath;
+    }
+
+    if (!bLowQuality && FPaths::FileExists(LowQualityFallbackPath))
+    {
+        int32 RequestGeneration = 0;
+        {
+            FScopeLock Lock(&VideoFramePreviewRequestMutex);
+            RequestGeneration = SnapshotPreviewCacheGenerations.FindRef(RequestingNodeId);
+            if (!PendingVideoFramePreviewKeys.Contains(PendingKey))
+            {
+                PendingVideoFramePreviewKeys.Add(PendingKey);
+            }
+            else
+            {
+                return LowQualityFallbackPath;
+            }
+        }
+
+        TWeakObjectPtr<UAIMediaEditorSubsystem> WeakThis(this);
+        Async(EAsyncExecution::ThreadPool, [WeakThis, FFmpegExecutable, VideoPath, FrameIndex, PreviewPath, ProgressPath, PendingKey, RequestingNodeId, WorkflowPath, RequestGeneration]()
+        {
+            DeleteFileWithRetries(PreviewPath);
+            IFileManager::Get().Delete(*ProgressPath, false, true, true);
+
+            FString StdOut;
+            FString StdErr;
+            const FString Args = BuildFFmpegSnapshotArguments(VideoPath, FrameIndex, ProgressPath, PreviewPath);
+            int32 ReturnCode = INDEX_NONE;
+            FPlatformProcess::ExecProcess(*FFmpegExecutable, *Args, &ReturnCode, &StdOut, &StdErr);
+            IFileManager::Get().Delete(*ProgressPath, false, true, true);
+
+            AsyncTask(ENamedThreads::GameThread, [WeakThis, PreviewPath, ProgressPath, PendingKey, RequestingNodeId, WorkflowPath, ReturnCode, RequestGeneration]()
+            {
+                if (!WeakThis.IsValid())
+                {
+                    return;
+                }
+
+                bool bIsStaleRequest = false;
+                {
+                    FScopeLock Lock(&WeakThis->VideoFramePreviewRequestMutex);
+                    WeakThis->PendingVideoFramePreviewKeys.Remove(PendingKey);
+                    bIsStaleRequest = WeakThis->SnapshotPreviewCacheGenerations.FindRef(RequestingNodeId) != RequestGeneration;
+                }
+
+                if (bIsStaleRequest)
+                {
+                    DeleteFileWithRetries(PreviewPath);
+                    IFileManager::Get().Delete(*ProgressPath, false, true, true);
+                    return;
+                }
+
+                if (ReturnCode == 0 && FPaths::FileExists(PreviewPath) && RequestingNodeId.IsValid())
+                {
+                    FAIMediaNodeRefreshNotification Notification;
+                    Notification.NodeId = RequestingNodeId;
+                    Notification.SourceNodeId = RequestingNodeId;
+                    Notification.WorkflowPath = WorkflowPath;
+                    Notification.Status = EAIMediaNodeExecutionStatus::Succeeded;
+                    Notification.UpdatedAt = FDateTime::UtcNow();
+                    WeakThis->BroadcastNodeRefreshRequested(Notification);
+                }
+            });
+        });
+
+        return LowQualityFallbackPath;
+    }
+
+    int32 RequestGeneration = 0;
+    {
+        FScopeLock Lock(&VideoFramePreviewRequestMutex);
+        RequestGeneration = SnapshotPreviewCacheGenerations.FindRef(RequestingNodeId);
+        if (PendingVideoFramePreviewKeys.Contains(PendingKey))
+        {
+            return FString();
+        }
+        PendingVideoFramePreviewKeys.Add(PendingKey);
+    }
+
+    TWeakObjectPtr<UAIMediaEditorSubsystem> WeakThis(this);
+    Async(EAsyncExecution::ThreadPool, [WeakThis, FFmpegExecutable, VideoPath, FrameIndex, bLowQuality, PreviewPath, ProgressPath, PendingKey, RequestingNodeId, WorkflowPath, RequestGeneration]()
+    {
+        DeleteFileWithRetries(PreviewPath);
+        IFileManager::Get().Delete(*ProgressPath, false, true, true);
+
+        FString StdOut;
+        FString StdErr;
+        const FString Args = bLowQuality
+            ? BuildFFmpegPreviewSnapshotArguments(VideoPath, FrameIndex, ProgressPath, PreviewPath)
+            : BuildFFmpegSnapshotArguments(VideoPath, FrameIndex, ProgressPath, PreviewPath);
+        int32 ReturnCode = INDEX_NONE;
+        FPlatformProcess::ExecProcess(*FFmpegExecutable, *Args, &ReturnCode, &StdOut, &StdErr);
+        IFileManager::Get().Delete(*ProgressPath, false, true, true);
+
+        AsyncTask(ENamedThreads::GameThread, [WeakThis, PreviewPath, ProgressPath, PendingKey, RequestingNodeId, WorkflowPath, ReturnCode, RequestGeneration]()
+        {
+            if (!WeakThis.IsValid())
+            {
+                return;
+            }
+
+            bool bIsStaleRequest = false;
+            {
+                FScopeLock Lock(&WeakThis->VideoFramePreviewRequestMutex);
+                WeakThis->PendingVideoFramePreviewKeys.Remove(PendingKey);
+                bIsStaleRequest = WeakThis->SnapshotPreviewCacheGenerations.FindRef(RequestingNodeId) != RequestGeneration;
+            }
+
+            if (bIsStaleRequest)
+            {
+                DeleteFileWithRetries(PreviewPath);
+                IFileManager::Get().Delete(*ProgressPath, false, true, true);
+                return;
+            }
+
+            if (ReturnCode == 0 && FPaths::FileExists(PreviewPath) && RequestingNodeId.IsValid())
+            {
+                FAIMediaNodeRefreshNotification Notification;
+                Notification.NodeId = RequestingNodeId;
+                Notification.SourceNodeId = RequestingNodeId;
+                Notification.WorkflowPath = WorkflowPath;
+                Notification.Status = EAIMediaNodeExecutionStatus::Succeeded;
+                Notification.UpdatedAt = FDateTime::UtcNow();
+                WeakThis->BroadcastNodeRefreshRequested(Notification);
+            }
+        });
+    });
+
+    return FString();
+}
+
+TArray<FString> UAIMediaEditorSubsystem::GetOrCreateVideoPreviewSequenceImages(const FString& VideoPath, const FGuid& RequestingNodeId, const FString& WorkflowPath)
+{
+    const FString FFmpegExecutable = ResolveFFmpegExecutablePath(false);
+    if (FFmpegExecutable.IsEmpty() || VideoPath.IsEmpty() || !FPaths::FileExists(FFmpegExecutable) || !FPaths::FileExists(VideoPath))
+    {
+        return {};
+    }
+
+    const UAIMediaEditorSettings* Settings = GetDefault<UAIMediaEditorSettings>();
+    const FString NodeCacheDirectory = BuildSnapshotPreviewNodeDirectory(
+        ResolveProjectRelativeDirectory(Settings->ExportDirectory) / TEXT("_SnapshotPreviewCache"),
+        RequestingNodeId);
+    const FString SequenceDirectory = BuildSnapshotPreviewSequenceDirectory(NodeCacheDirectory, VideoPath);
+    const FString CompletionMarkerPath = SequenceDirectory / TEXT(".complete");
+    const TArray<FString> ExistingFiles = CollectSnapshotPreviewSequenceFiles(SequenceDirectory);
+
+    if (!ExistingFiles.IsEmpty() && FPaths::FileExists(CompletionMarkerPath))
+    {
+        return ExistingFiles;
+    }
+
+    const FString PendingKey = BuildSnapshotPreviewSequencePendingKey(RequestingNodeId, VideoPath);
+    int32 RequestGeneration = 0;
+    {
+        FScopeLock Lock(&VideoFramePreviewRequestMutex);
+        RequestGeneration = SnapshotPreviewCacheGenerations.FindRef(RequestingNodeId);
+        if (PendingVideoPreviewSequenceKeys.Contains(PendingKey))
+        {
+            return ExistingFiles;
+        }
+        PendingVideoPreviewSequenceKeys.Add(PendingKey);
+    }
+
+    TWeakObjectPtr<UAIMediaEditorSubsystem> WeakThis(this);
+    Async(EAsyncExecution::ThreadPool, [WeakThis, FFmpegExecutable, VideoPath, SequenceDirectory, CompletionMarkerPath, PendingKey, RequestingNodeId, WorkflowPath, RequestGeneration]()
+    {
+        IFileManager::Get().DeleteDirectory(*SequenceDirectory, false, true);
+        IFileManager::Get().MakeDirectory(*SequenceDirectory, true);
+
+        const FString ProgressPath = SequenceDirectory / TEXT("sequence.progress");
+        const FString OutputPattern = SequenceDirectory / TEXT("frame_%06d.jpg");
+        if (WeakThis.IsValid() && RequestingNodeId.IsValid())
+        {
+            AsyncTask(ENamedThreads::GameThread, [WeakThis, RequestingNodeId, WorkflowPath]()
+            {
+                if (!WeakThis.IsValid())
+                {
+                    return;
+                }
+
+                ApplySnapshotPreviewCacheProgress(
+                    WorkflowPath,
+                    RequestingNodeId,
+                    EAIMediaNodeExecutionStatus::Running,
+                    0.f,
+                    TEXT("Caching Preview"),
+                    TEXT("Caching low-res frames"));
+
+                FAIMediaNodeRefreshNotification Notification;
+                Notification.NodeId = RequestingNodeId;
+                Notification.SourceNodeId = RequestingNodeId;
+                Notification.WorkflowPath = WorkflowPath;
+                Notification.Status = EAIMediaNodeExecutionStatus::Running;
+                Notification.UpdatedAt = FDateTime::UtcNow();
+                WeakThis->BroadcastNodeRefreshRequested(Notification);
+            });
+        }
+
+        const TSharedRef<TAtomic<bool>> bProcessFinished = MakeShared<TAtomic<bool>>(false);
+        if (WeakThis.IsValid() && RequestingNodeId.IsValid())
+        {
+            Async(EAsyncExecution::ThreadPool, [WeakThis, RequestingNodeId, ProgressPath, WorkflowPath, bProcessFinished]()
+            {
+                while (!bProcessFinished->Load())
+                {
+                    float ProgressPercent = 0.f;
+                    if (TryReadFFmpegPreviewSequenceProgress(ProgressPath, ProgressPercent))
+                    {
+                        AsyncTask(ENamedThreads::GameThread, [WeakThis, RequestingNodeId, WorkflowPath, ProgressPercent]()
+                        {
+                            if (!WeakThis.IsValid())
+                            {
+                                return;
+                            }
+
+                            ApplySnapshotPreviewCacheProgress(
+                                WorkflowPath,
+                                RequestingNodeId,
+                                EAIMediaNodeExecutionStatus::Running,
+                                FMath::Clamp(ProgressPercent, 1.f, 95.f),
+                                TEXT("Caching Preview"),
+                                TEXT("Caching low-res frames"));
+
+                            FAIMediaNodeRefreshNotification Notification;
+                            Notification.NodeId = RequestingNodeId;
+                            Notification.SourceNodeId = RequestingNodeId;
+                            Notification.WorkflowPath = WorkflowPath;
+                            Notification.Status = EAIMediaNodeExecutionStatus::Running;
+                            Notification.UpdatedAt = FDateTime::UtcNow();
+                            WeakThis->BroadcastNodeRefreshRequested(Notification);
+                        });
+                    }
+
+                    FPlatformProcess::Sleep(0.08f);
+                }
+            });
+        }
+
+        FString StdOut;
+        FString StdErr;
+        const FString Args = BuildFFmpegPreviewSequenceArguments(VideoPath, ProgressPath, OutputPattern);
+        int32 ReturnCode = INDEX_NONE;
+        FPlatformProcess::ExecProcess(*FFmpegExecutable, *Args, &ReturnCode, &StdOut, &StdErr);
+        bProcessFinished->Store(true);
+        IFileManager::Get().Delete(*ProgressPath, false, true, true);
+
+        AsyncTask(ENamedThreads::GameThread, [WeakThis, SequenceDirectory, CompletionMarkerPath, PendingKey, RequestingNodeId, WorkflowPath, ReturnCode, RequestGeneration]()
+        {
+            if (!WeakThis.IsValid())
+            {
+                return;
+            }
+
+            bool bIsStaleRequest = false;
+            {
+                FScopeLock Lock(&WeakThis->VideoFramePreviewRequestMutex);
+                WeakThis->PendingVideoPreviewSequenceKeys.Remove(PendingKey);
+                bIsStaleRequest = WeakThis->SnapshotPreviewCacheGenerations.FindRef(RequestingNodeId) != RequestGeneration;
+            }
+
+            if (bIsStaleRequest)
+            {
+                Async(EAsyncExecution::ThreadPool, [SequenceDirectory]()
+                {
+                    IFileManager::Get().DeleteDirectory(*SequenceDirectory, false, true);
+                });
+                return;
+            }
+
+            const TArray<FString> SequenceFiles = CollectSnapshotPreviewSequenceFiles(SequenceDirectory);
+            if (ReturnCode == 0 && !SequenceFiles.IsEmpty())
+            {
+                FFileHelper::SaveStringToFile(TEXT("ok"), *CompletionMarkerPath);
+
+                ApplySnapshotPreviewCacheProgress(
+                    WorkflowPath,
+                    RequestingNodeId,
+                    EAIMediaNodeExecutionStatus::Succeeded,
+                    100.f,
+                    TEXT("Preview Cached"),
+                    TEXT("Preview Cached"));
+
+                FAIMediaNodeRefreshNotification Notification;
+                Notification.NodeId = RequestingNodeId;
+                Notification.SourceNodeId = RequestingNodeId;
+                Notification.WorkflowPath = WorkflowPath;
+                Notification.Status = EAIMediaNodeExecutionStatus::Succeeded;
+                Notification.PreviewSequenceFiles = SequenceFiles;
+                Notification.UpdatedAt = FDateTime::UtcNow();
+                WeakThis->BroadcastNodeRefreshRequested(Notification);
+            }
+            else
+            {
+                ApplySnapshotPreviewCacheProgress(
+                    WorkflowPath,
+                    RequestingNodeId,
+                    EAIMediaNodeExecutionStatus::Idle,
+                    0.f,
+                    FString(),
+                    TEXT("Idle"));
+
+                FAIMediaNodeRefreshNotification Notification;
+                Notification.NodeId = RequestingNodeId;
+                Notification.SourceNodeId = RequestingNodeId;
+                Notification.WorkflowPath = WorkflowPath;
+                Notification.Status = EAIMediaNodeExecutionStatus::Cancelled;
+                Notification.UpdatedAt = FDateTime::UtcNow();
+                WeakThis->BroadcastNodeRefreshRequested(Notification);
+            }
+        });
+    });
+
+    return ExistingFiles;
+}
+
+void UAIMediaEditorSubsystem::ClearSnapshotFramePreviewCache(const FGuid& NodeId)
+{
+    if (!NodeId.IsValid())
+    {
+        return;
+    }
+
+    const UAIMediaEditorSettings* Settings = GetDefault<UAIMediaEditorSettings>();
+    const FString BaseCacheDirectory = ResolveProjectRelativeDirectory(Settings->ExportDirectory) / TEXT("_SnapshotPreviewCache");
+    const FString NodeCacheDirectory = BuildSnapshotPreviewNodeDirectory(BaseCacheDirectory, NodeId);
+
+    {
+        FScopeLock Lock(&VideoFramePreviewRequestMutex);
+        SnapshotPreviewCacheGenerations.FindOrAdd(NodeId)++;
+        const FString NodeKeyPrefix = NodeId.ToString(EGuidFormats::Digits);
+        for (auto It = PendingVideoFramePreviewKeys.CreateIterator(); It; ++It)
+        {
+            if (It->StartsWith(NodeKeyPrefix))
+            {
+                It.RemoveCurrent();
+            }
+        }
+    }
+
+    Async(EAsyncExecution::ThreadPool, [NodeCacheDirectory]()
+    {
+        IFileManager::Get().DeleteDirectory(*NodeCacheDirectory, false, true);
+    });
 }
 
 void UAIMediaEditorSubsystem::Initialize(FSubsystemCollectionBase& Collection)

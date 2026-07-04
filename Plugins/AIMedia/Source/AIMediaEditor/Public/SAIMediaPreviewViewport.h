@@ -28,6 +28,7 @@ struct FAIMediaPreviewVideoSession
         bVideoPlaybackRequested = false;
         bVideoPosterFramePrepared = false;
         bSelectionFrameOpenRequested = false;
+        LastSelectionPreviewFrameIndex = INDEX_NONE;
         PendingPosterRefreshAttempts = 0;
         NextPosterRefreshAttemptSeconds = 0.0;
     }
@@ -79,6 +80,7 @@ struct FAIMediaPreviewVideoSession
     bool bVideoPlaybackRequested = false;
     bool bVideoPosterFramePrepared = false;
     bool bSelectionFrameOpenRequested = false;
+    int32 LastSelectionPreviewFrameIndex = INDEX_NONE;
     int32 PendingPosterRefreshAttempts = 0;
     double NextPosterRefreshAttemptSeconds = 0.0;
 };
